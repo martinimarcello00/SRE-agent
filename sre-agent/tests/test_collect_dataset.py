@@ -256,6 +256,15 @@ assert "agent_client_stats_spans_dropped_total" in c.trace_loss([(900, counters(
 assert "restarted" in c.trace_loss([(90, counters()), (900, counters(restarts=1))], 100)
 assert "restarted" in c.trace_loss([(90, counters()), (900, counters(pod="jaeger-2"))], 100)  # a new pod, an empty store
 assert c.trace_loss([], 100) == "Jaeger's counters were never read"
+# A loss up to MAX_SPAN_LOSS of the spans received passes, recorded with its windows; above it the run is redone
+ok = [(90, counters(collector_spans_received_total=1000)), (110, counters(collector_spans_received_total=2e6)),
+      (120, counters(collector_spans_dropped_total=56, collector_spans_received_total=4e6)),
+      (900, counters(collector_spans_dropped_total=56, collector_spans_received_total=7.7e6))]
+minor = {}
+assert c.trace_loss(ok, 100, minor) is None
+assert minor["lost"] == {"collector_spans_dropped_total": 56} and minor["windows"] == [[120, 56]] and minor["share_pct"] < 0.001
+bad = [(90, counters()), (900, counters(collector_spans_dropped_total=56, collector_spans_received_total=1e5))]
+assert "0.0560% of those received" in c.trace_loss(bad, 100, minor := {}) and not minor
 
 # The watch samples in a thread from before the deploy, once more at the end, in time order; failed reads are skipped
 reads = iter([{}, RuntimeError("no cluster"), counters(), counters(), counters(), counters(), counters()])
@@ -403,6 +412,9 @@ result, meta, _ = attempt(d)
 assert result == "invalid" and meta["reason"].startswith("traces: Jaeger lost spans under load") and "1200" in meta["reason"]
 d, log = deps(samples=[(3990.0, counters(collector_spans_dropped_total=300)), (5000.0, counters(collector_spans_dropped_total=300))])
 assert attempt(d)[0] == "valid"  # dropped during the deploy (Social's graph load), before the load: the data is whole
+d, log = deps(samples=[(3990.0, counters()), (5000.0, counters(collector_spans_dropped_total=56, collector_spans_received_total=7.7e6))])
+result, meta, _ = attempt(d)
+assert result == "valid" and meta["trace_loss_minor"]["windows"] == [[5000, 56]]  # a few spans in millions: kept, recorded
 d, log = deps(samples=[(4005.0, counters()), (5000.0, counters(restarts=1))])
 assert "restarted" in attempt(d)[1]["reason"]
 d, log = deps(export_jaeger=lambda *a: {"traces": 5, "full_blocks": [4050], "seconds": 0.1})
