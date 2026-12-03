@@ -53,6 +53,9 @@ JAEGER_LOSS_COUNTERS = ("jaeger_collector_spans_dropped_total", "jaeger_collecto
                         "jaeger_agent_thrift_udp_server_packets_dropped_total", "jaeger_agent_client_stats_spans_dropped_total")
 JAEGER_INFO_COUNTERS = ("jaeger_collector_spans_received_total",)
 MAX_SPAN_LOSS = 1e-4  # 0.01% of the spans received under load
+# Losses are counted from the first sample this long after the load starts: the last one before it is up to JAEGER_WATCH_S
+# old, and charged the load with what the deploy lost in its last seconds (Social r28, 3/12). Not past the warm-up.
+LOSS_FROM_S, LOSS_FROM_MAX_S = 30, 300
 SOCIAL_SAMPLING = 0.6  # share of Social requests traced (the chart's default is 0.01); Hotel traces all of them, its own default
 SETUP_S = 410  # measured on 2026-11-03, cluster to fault without settle; only for the --dry-run estimate
 # Longest wait for AIOpsLab to deploy and inject, settle excluded: the app deploy alone may take up to 900 s on a slow disk
@@ -283,13 +286,20 @@ def jaeger_counters(kubectl, namespace):
             **loss_counters(text)}
 
 
-def trace_loss(samples, t_load, minor=None):
+def loss_baseline(samples, t_load):
+    """The counters the losses are counted from: the first sample LOSS_FROM_S into the load; if none was read before the
+    warm-up ended, the last one before the load; {} (from zero) without either."""
+    return next((c for t, c in samples if LOSS_FROM_S <= t - t_load <= LOSS_FROM_MAX_S),
+                next((c for t, c in reversed(samples) if t <= t_load), {}))
+
+
+def trace_loss(samples, t_load, detail=None):
     """Why the run's traces are not whole, from Jaeger's counters sampled as (time, counters): None when they are.
 
-    The baseline is the last sample before the load starts (the deploy may drop spans: Social's graph load), or zero;
-    the end is the last sample, taken at the end of the observation. A restart or a new Jaeger pod wipes the in-memory
-    store, so it fails too. A loss up to MAX_SPAN_LOSS of the spans received passes: it is written into `minor` (a dict)
-    with the sampling windows it happened in, as [time, spans].
+    Losses are counted from loss_baseline (the deploy may drop spans: Social's graph load) to the last sample, taken at
+    the end of the observation. A restart or a new Jaeger pod since before the load wipes the in-memory store, so it fails
+    too. A loss up to MAX_SPAN_LOSS of the spans received passes. Any loss, passed or not, is written into `detail` (a
+    dict) with the sampling windows it happened in, as [time, spans].
     """
     if not samples:
         return "Jaeger's counters were never read"
@@ -297,23 +307,22 @@ def trace_loss(samples, t_load, minor=None):
     first, last = (before[-1] if before else {}), samples[-1][1]
     if (first["pod"], first["restarts"]) != (last["pod"], last["restarts"]) if first else last["restarts"]:
         return f"Jaeger restarted under load ({last['pod']}, {last['restarts']} restarts): its traces were wiped"
-    lost = {k.removeprefix("jaeger_"): round(last[k] - first.get(k, 0.0)) for k in JAEGER_LOSS_COUNTERS if last[k] > first.get(k, 0.0)}
+    base = loss_baseline(samples, t_load)
+    lost = {k.removeprefix("jaeger_"): round(last[k] - base.get(k, 0.0)) for k in JAEGER_LOSS_COUNTERS if last[k] > base.get(k, 0.0)}
     if not lost:
         return None
-    received = last[JAEGER_INFO_COUNTERS[0]] - first.get(JAEGER_INFO_COUNTERS[0], 0.0)
+    received = last[JAEGER_INFO_COUNTERS[0]] - base.get(JAEGER_INFO_COUNTERS[0], 0.0)
     share = sum(lost.values()) / received if received > 0 else float("inf")
-    if share > MAX_SPAN_LOSS:
-        return f"Jaeger lost spans under load: {lost} ({100 * share:.4f}% of those received)"
-    windows, prev = [], first
-    for t, c in samples:
-        if t > t_load:
-            n = round(sum(c[k] - prev.get(k, 0.0) for k in JAEGER_LOSS_COUNTERS))
-            if n > 0:
-                windows.append([round(t), n])
-            prev = c
-    if minor is not None:
-        minor.update(lost=lost, received=round(received), share_pct=round(100 * share, 5), windows=windows)
-    return None
+    start = next((i + 1 for i, (_, c) in enumerate(samples) if c is base), 0)
+    windows, prev = [], base
+    for t, c in samples[start:]:
+        n = round(sum(c[k] - prev.get(k, 0.0) for k in JAEGER_LOSS_COUNTERS))
+        if n > 0:
+            windows.append([round(t), n])
+        prev = c
+    if detail is not None:
+        detail.update(lost=lost, received=round(received), share_pct=round(100 * share, 5) if received > 0 else None, windows=windows)
+    return f"Jaeger lost spans under load: {lost} ({100 * share:.4f}% of those received)" if share > MAX_SPAN_LOSS else None
 
 
 def export_cluster_state(kubectl, namespace, out):
@@ -403,7 +412,8 @@ def run_once(run, attempt_dir, args, deps):
                     deps.sleep(max(0.0, meta["run_meta"]["t_injected"] + observe_s - deps.now()))
             t_load = meta["run_meta"].get("t_workload", meta["run_meta"]["t_inject"])
             meta["jaeger_counters"] = {"samples": len(jaeger_samples), "end": jaeger_samples[-1][1] if jaeger_samples else None,
-                                       "before_load": next((c for t, c in reversed(jaeger_samples) if t <= t_load), None)}
+                                       "before_load": next((c for t, c in reversed(jaeger_samples) if t <= t_load), None),
+                                       "loss_baseline": loss_baseline(jaeger_samples, t_load)}
             start, end = meta["run_meta"]["t_deployed"] - 60, deps.now()
             meta["t_export"] = end
             try:
@@ -420,11 +430,11 @@ def run_once(run, attempt_dir, args, deps):
                     jaeger = deps.export_jaeger(scenario.get("service_starting_point") or "frontend", start, end, attempt_dir)
                 meta.update(traces=jaeger["traces"], jaeger_full_blocks=jaeger["full_blocks"], jaeger_export_s=jaeger["seconds"])
                 full_under_load = [b for b in jaeger["full_blocks"] if b + JAEGER_BLOCK_S > t_load]
-                minor = {}
-                meta["trace_check"] = trace_loss(jaeger_samples, t_load, minor) or (
+                loss = {}
+                meta["trace_check"] = trace_loss(jaeger_samples, t_load, loss) or (
                     f"export seconds at the {JAEGER_TRACES_PER_BLOCK}-trace limit under load: {full_under_load}" if full_under_load else None)
-                if minor:
-                    meta["trace_loss_minor"] = minor
+                if loss:
+                    meta["trace_loss" if meta["trace_check"] else "trace_loss_minor"] = loss
             except Exception as e:  # traces are part of the data: without them the run is redone
                 meta["export_errors"]["jaeger"] = repr(e)
                 meta["trace_check"] = "Jaeger export failed"

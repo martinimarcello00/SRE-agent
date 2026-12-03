@@ -264,7 +264,17 @@ minor = {}
 assert c.trace_loss(ok, 100, minor) is None
 assert minor["lost"] == {"collector_spans_dropped_total": 56} and minor["windows"] == [[120, 56]] and minor["share_pct"] < 0.001
 bad = [(90, counters()), (900, counters(collector_spans_dropped_total=56, collector_spans_received_total=1e5))]
-assert "0.0560% of those received" in c.trace_loss(bad, 100, minor := {}) and not minor
+assert "0.0560% of those received" in c.trace_loss(bad, 100, loss := {}) and loss["windows"] == [[900, 56]]  # recorded too
+# What the deploy loses in its last seconds, after the last sample before the load, is not the load's (Social r28)
+RECV = "collector_spans_received_total"
+edge = [(95, counters()), (105, counters(collector_spans_dropped_total=799, **{RECV: 1e4})),
+        (135, counters(collector_spans_dropped_total=799, **{RECV: 5e4})), (900, counters(collector_spans_dropped_total=799, **{RECV: 3.9e6}))]
+assert c.trace_loss(edge, 100, loss := {}) is None and not loss
+mid = edge[:3] + [(500, counters(collector_spans_dropped_total=1598, **{RECV: 2e6})), (900, counters(collector_spans_dropped_total=1598, **{RECV: 3.9e6}))]
+assert "'collector_spans_dropped_total': 799}" in c.trace_loss(mid, 100, loss := {}) and loss["windows"] == [[500, 799]]
+# No sample read in the warm-up: from the last one before the load, never from a late one that would hide the loss
+assert "1598" in c.trace_loss([edge[0], mid[3], mid[4]], 100) and c.loss_baseline([], 100) == {}
+assert "restarted" in c.trace_loss([(95, counters()), (135, counters(pod="jaeger-2")), (900, counters(pod="jaeger-2"))], 100)
 
 # The watch samples in a thread from before the deploy, once more at the end, in time order; failed reads are skipped
 reads = iter([{}, RuntimeError("no cluster"), counters(), counters(), counters(), counters(), counters()])
