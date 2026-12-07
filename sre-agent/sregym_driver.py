@@ -4,7 +4,8 @@ Step 1 of the verification plan (project doc `driver-sregym.md`, section 9): che
 with the conductor without running the agent.
   - prints the interpreter, the working directory and the variables received from the conductor;
   - waits for the "diagnosis" stage (GET /status) and reads the app info (GET /get_app);
-  - submits ONLY when asked with --submit "TEXT" (step 2); otherwise exits without submitting.
+  - submits ONLY when asked, with --submit "TEXT" or --submit-file PATH (step 2);
+    otherwise exits without submitting.
 
 Imports no SRE-Agent module: it must run even if the agent's environment is broken.
 """
@@ -27,6 +28,7 @@ TAG = "[sre-agent-driver]"
 
 EXIT_OK = 0  # submission accepted
 EXIT_CONDUCTOR = 1  # conductor unreachable, or not in the expected stage
+EXIT_BAD_INPUT = 3  # submission file missing or empty
 EXIT_NO_SUBMISSION = 4  # exited without submitting (intended in step 1); same code as mini_sre
 EXIT_SUBMIT_REJECTED = 5  # /submit returned an error (409, 503, ...)
 
@@ -128,6 +130,20 @@ def get_app(base: str, retries: int = 6, backoff_s: float = 5) -> dict:
     raise AssertionError("unreachable")
 
 
+def read_submission_file(path: str) -> str:
+    """Read the diagnosis to submit. Relative paths resolve against the working directory (kickoff_workdir).
+
+    Raise ValueError if the file is missing or empty: submitting an empty diagnosis would waste the attempt.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"submission file not found: {p.resolve()}")
+    text = p.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ValueError(f"submission file is empty: {p.resolve()}")
+    return text
+
+
 def submit(base: str, solution: str) -> requests.Response:
     # The server waits up to 300 s for the requested stage to open (conductor_api.py,
     # _SUBMISSION_WAIT_SECONDS): the client timeout must be above that.
@@ -143,17 +159,31 @@ def submit(base: str, solution: str) -> requests.Response:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fake SRE-Agent driver for SREGym")
-    parser.add_argument(
-        "--submit",
-        metavar="TEXT",
+    # At most one of the two: without either, the driver does not submit (step 1).
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--submit", metavar="TEXT", default=None, help="submit TEXT as the diagnosis")
+    source.add_argument(
+        "--submit-file",
+        metavar="PATH",
         default=None,
-        help="submit TEXT as the diagnosis (step 2). Without this option the driver does not submit.",
+        help="submit the content of PATH as the diagnosis (relative to the working directory). "
+        "Preferred in the agent registry: the text never goes through the shell.",
     )
     args = parser.parse_args()
 
     started = time.monotonic()
     log("starting")
     print_environment()
+
+    # Read the file before talking to the conductor, so a wrong path fails fast and visibly.
+    solution = args.submit
+    if args.submit_file is not None:
+        try:
+            solution = read_submission_file(args.submit_file)
+        except ValueError as e:
+            log(f"ERROR: {e}")
+            return EXIT_BAD_INPUT
+        log(f"submission loaded from {args.submit_file} ({len(solution)} chars)")
 
     base = base_url()
     log(f"conductor = {base}")
@@ -176,11 +206,13 @@ def main() -> int:
     log("/get_app ->")
     print(json.dumps(app, indent=2, ensure_ascii=False))
 
-    if args.submit is None:
+    if solution is None:
         log("no submission (step 1): exiting. The conductor will record the attempt as incomplete.")
         return EXIT_NO_SUBMISSION
 
-    resp = submit(base, args.submit)
+    log("submitting:")
+    print(solution)
+    resp = submit(base, solution)
     log(f"/submit -> {resp.status_code}: {resp.text}")
     if not resp.ok:
         # 409 = stage not ready / already passed / duplicate submission: record it, do not retry.
