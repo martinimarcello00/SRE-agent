@@ -8,6 +8,9 @@ with the conductor without running the agent.
     otherwise exits without submitting.
 
 Imports no SRE-Agent module: it must run even if the agent's environment is broken.
+
+Run from sre-agent/ as a module, so that sre-agent/ is on sys.path:
+    python -m sregym_runner.driver [--submit TEXT | --submit-file PATH]
 """
 
 import argparse
