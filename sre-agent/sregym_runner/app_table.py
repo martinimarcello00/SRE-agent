@@ -15,14 +15,20 @@ class AppInfo:
     app_name: str  # name the SRE-Agent knows (not SREGym's metadata name)
     datagraph_file: str  # map in MCP-server/service-graph/
     trace_service_starting_point: str  # entry service for the Triage's trace analysis
+    # Name prefix of SREGym's load generator pod, which the k8s proxy hides (label job=workload or
+    # app=load-generator). Used only by the visibility check of step 4, never given to the agent.
+    load_generator_pod_prefix: str
     # app_summary (D2): added with the full driver (step 5).
 
 
 APPS: dict[str, AppInfo] = {
-    "hotel-reservation": AppInfo("Hotel Reservation", "hotel-reservation-datagraph.txt", "frontend"),
-    "social-network": AppInfo("Social Network", "social-network-datagraph.txt", "nginx-thrift"),
+    # wrk2-job: Wrk2WorkloadManager default job_name (sregym/generators/workload/wrk2.py), verified.
+    "hotel-reservation": AppInfo("Hotel Reservation", "hotel-reservation-datagraph.txt", "frontend", "wrk2-job"),
+    # Same Wrk2 workload as Hotel Reservation: inferred, to be verified on the first Social Network run.
+    "social-network": AppInfo("Social Network", "social-network-datagraph.txt", "nginx-thrift", "wrk2-job"),
     # Known mismatch with SREGym's Services (doc [3e]): fine for checks, to be fixed before Astronomy Shop runs.
-    "astronomy-shop": AppInfo("Astronomy Shop", "astronomy-shop-datagraph.txt", "frontend-proxy"),
+    # load-generator: Helm chart component (sregym/service/apps/astronomy_shop.py): inferred, to be verified.
+    "astronomy-shop": AppInfo("Astronomy Shop", "astronomy-shop-datagraph.txt", "frontend-proxy", "load-generator"),
 }
 
 

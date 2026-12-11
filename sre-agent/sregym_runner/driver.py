@@ -9,7 +9,10 @@ Verification steps of the project doc `driver-sregym.md`, section 9, without run
     with direct HTTP queries (3.1), sets the variables the agent reads and queries the same backends
     through the agent's own code (3.2). --hold keeps the tunnels open for manual checks;
   - step 3bis (--datagraph-check, implies --telemetry-check): reloads Neo4j with the app's map and
-    checks it (the app comes from the per-app table, keyed by the namespace of /get_app).
+    checks it (the app comes from the per-app table, keyed by the namespace of /get_app);
+  - step 4 (--visibility-check, implies --datagraph-check): imports the agent's config, applies D8
+    (KUBECONFIG to the MCP servers, option B; --no-kubeconfig-fix skips it for the negative control),
+    imports the tools and checks through them, server by server, whether objects hidden by the proxy are visible.
 
 Imports SRE-Agent code only in step 3.2, after setting the environment: steps 1 and 2 must run even if
 the agent's environment is broken.
@@ -31,6 +34,7 @@ import requests
 from sregym_runner.app_table import AppInfo, lookup
 from sregym_runner.datagraph_setup import load_datagraph
 from sregym_runner.port_forward import PortForward
+from sregym_runner.visibility_check import check_visibility
 from sregym_runner.telemetry_check import (
     JAEGER,
     OBSERVE_NAMESPACE,
@@ -55,6 +59,7 @@ EXIT_SUBMIT_REJECTED = 5  # /submit returned an error (409, 503, ...)
 EXIT_AGENT_CONFIG = 6  # step 3.2: the agent's code reads wrong URLs or cannot reach the backends
 EXIT_DATAGRAPH = 7  # step 3bis: Neo4j unreachable, graph empty or without the app's entry service
 EXIT_UNKNOWN_APP = 8  # the namespace of /get_app is not in the per-app table
+EXIT_VISIBILITY = 9  # step 4: hidden objects visible with D8, not visible without it, or a server not judgeable
 
 # Neo4j runs in a container on the host (doc, trap 19). Set explicitly: otherwise ConfigManager takes it
 # from the .env (trap 15). NEO4J_USER and NEO4J_PASSWORD stay in the .env: they are secrets.
@@ -166,9 +171,18 @@ def get_app(base: str, retries: int = 6, backoff_s: float = 5) -> dict:
 # ---------------------------------------------------------------- step 3: telemetry
 
 
-def telemetry_check(app: dict, app_info: AppInfo, prometheus_service: str, hold_s: float, datagraph: bool) -> int:
+def telemetry_check(
+    app: dict,
+    app_info: AppInfo,
+    prometheus_service: str,
+    hold_s: float,
+    datagraph: bool,
+    visibility: bool = False,
+    kubeconfig_fix: bool = True,
+) -> int:
     """Step 3: tunnels, direct queries (3.1), environment, queries through the agent's code (3.2);
-    with `datagraph`, step 3bis on top (Neo4j reload and check).
+    with `datagraph`, step 3bis on top (Neo4j reload and check); with `visibility`, step 4 on top
+    (D8 unless `kubeconfig_fix` is False, then the namespaces seen by the MCP servers).
 
     The tunnels are closed when this function returns, whatever happens (ExitStack + `with`).
     """
@@ -200,6 +214,12 @@ def telemetry_check(app: dict, app_info: AppInfo, prometheus_service: str, hold_
             else:
                 log("ERROR: step 3bis failed")
                 rc = EXIT_DATAGRAPH
+        if rc == EXIT_OK and visibility:
+            if check_visibility(namespace, app_info.load_generator_pod_prefix, kubeconfig_fix, log):
+                log("step 4 ok")
+            else:
+                log("ERROR: step 4 failed")
+                rc = EXIT_VISIBILITY
 
         # The hold also follows a failed check: that is when the open tunnels are most useful by hand.
         if hold_s > 0:
@@ -293,6 +313,16 @@ def main() -> int:
         help="step 3bis (implies --telemetry-check): reload Neo4j with the app's map and check it",
     )
     parser.add_argument(
+        "--visibility-check",
+        action="store_true",
+        help="step 4 (implies --datagraph-check): apply D8 and check which hidden objects the MCP servers can see",
+    )
+    parser.add_argument(
+        "--no-kubeconfig-fix",
+        action="store_true",
+        help="with --visibility-check: do NOT apply D8 (negative control of step 4 only, never for real runs)",
+    )
+    parser.add_argument(
         "--hold",
         metavar="SECONDS",
         type=float,
@@ -341,13 +371,23 @@ def main() -> int:
     log("/get_app ->")
     print(json.dumps(app, indent=2, ensure_ascii=False))
 
+    if args.visibility_check:
+        args.datagraph_check = True
     if args.telemetry_check or args.datagraph_check:
         app_info = lookup(app["namespace"])
         if app_info is None:
             log(f"ERROR: namespace {app['namespace']!r} is not in the per-app table (sregym_runner/app_table.py)")
             return EXIT_UNKNOWN_APP
         log(f"per-app table: {app_info}")
-        rc = telemetry_check(app, app_info, args.prometheus_service, args.hold, args.datagraph_check)
+        rc = telemetry_check(
+            app,
+            app_info,
+            args.prometheus_service,
+            args.hold,
+            args.datagraph_check,
+            visibility=args.visibility_check,
+            kubeconfig_fix=not args.no_kubeconfig_fix,
+        )
         if rc != EXIT_OK:
             log(f"checks failed: exiting with code {rc}, without submitting")
             return rc
