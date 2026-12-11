@@ -7,7 +7,9 @@ Verification steps of the project doc `driver-sregym.md`, section 9, without run
     otherwise exits without submitting;
   - step 3 (--telemetry-check): opens kubectl port-forward tunnels to Prometheus and Jaeger, checks them
     with direct HTTP queries (3.1), sets the variables the agent reads and queries the same backends
-    through the agent's own code (3.2). --hold keeps the tunnels open for manual checks.
+    through the agent's own code (3.2). --hold keeps the tunnels open for manual checks;
+  - step 3bis (--datagraph-check, implies --telemetry-check): reloads Neo4j with the app's map and
+    checks it (the app comes from the per-app table, keyed by the namespace of /get_app).
 
 Imports SRE-Agent code only in step 3.2, after setting the environment: steps 1 and 2 must run even if
 the agent's environment is broken.
@@ -26,6 +28,8 @@ from pathlib import Path
 
 import requests
 
+from sregym_runner.app_table import AppInfo, lookup
+from sregym_runner.datagraph_setup import load_datagraph
 from sregym_runner.port_forward import PortForward
 from sregym_runner.telemetry_check import (
     JAEGER,
@@ -49,6 +53,12 @@ EXIT_BAD_INPUT = 3  # submission file missing or empty
 EXIT_NO_SUBMISSION = 4  # exited without submitting (intended in step 1); same code as mini_sre
 EXIT_SUBMIT_REJECTED = 5  # /submit returned an error (409, 503, ...)
 EXIT_AGENT_CONFIG = 6  # step 3.2: the agent's code reads wrong URLs or cannot reach the backends
+EXIT_DATAGRAPH = 7  # step 3bis: Neo4j unreachable, graph empty or without the app's entry service
+EXIT_UNKNOWN_APP = 8  # the namespace of /get_app is not in the per-app table
+
+# Neo4j runs in a container on the host (doc, trap 19). Set explicitly: otherwise ConfigManager takes it
+# from the .env (trap 15). NEO4J_USER and NEO4J_PASSWORD stay in the .env: they are secrets.
+NEO4J_URI = "bolt://127.0.0.1:7687"
 
 # sre-agent/ is the working directory (kickoff_workdir); MCP-server/ sits next to it in the repo.
 MCP_SERVER_DIR = Path(__file__).resolve().parent.parent.parent / "MCP-server"
@@ -156,8 +166,9 @@ def get_app(base: str, retries: int = 6, backoff_s: float = 5) -> dict:
 # ---------------------------------------------------------------- step 3: telemetry
 
 
-def telemetry_check(app: dict, prometheus_service: str, hold_s: float) -> int:
-    """Step 3: tunnels, direct queries (3.1), environment, queries through the agent's code (3.2).
+def telemetry_check(app: dict, app_info: AppInfo, prometheus_service: str, hold_s: float, datagraph: bool) -> int:
+    """Step 3: tunnels, direct queries (3.1), environment, queries through the agent's code (3.2);
+    with `datagraph`, step 3bis on top (Neo4j reload and check).
 
     The tunnels are closed when this function returns, whatever happens (ExitStack + `with`).
     """
@@ -182,7 +193,13 @@ def telemetry_check(app: dict, prometheus_service: str, hold_s: float) -> int:
             log(f"ERROR: {e}")
             return EXIT_TELEMETRY
 
-        rc = _run_checks(prom.url, jaeger.url, namespace)
+        rc = _run_checks(prom.url, jaeger.url, namespace, app_info)
+        if rc == EXIT_OK and datagraph:
+            if load_datagraph(app_info, namespace, MCP_SERVER_DIR, log):
+                log("step 3bis ok")
+            else:
+                log("ERROR: step 3bis failed")
+                rc = EXIT_DATAGRAPH
 
         # The hold also follows a failed check: that is when the open tunnels are most useful by hand.
         if hold_s > 0:
@@ -191,7 +208,7 @@ def telemetry_check(app: dict, prometheus_service: str, hold_s: float) -> int:
     return rc
 
 
-def _run_checks(prometheus_url: str, jaeger_url: str, namespace: str) -> int:
+def _run_checks(prometheus_url: str, jaeger_url: str, namespace: str, app_info: AppInfo) -> int:
     """Steps 3.1 and 3.2 on open tunnels. Return EXIT_OK or the code of the step that failed."""
     if not check_direct(prometheus_url, jaeger_url, namespace, log):
         log("ERROR: step 3.1 failed")
@@ -199,12 +216,25 @@ def _run_checks(prometheus_url: str, jaeger_url: str, namespace: str) -> int:
     log("step 3.1 ok")
 
     # Every variable the agent reads is set explicitly, before any import of agent code (passo [4]).
-    expected = {"target_namespace": namespace, "prometheus_url": prometheus_url, "jaeger_url": jaeger_url}
+    expected = {
+        "target_namespace": namespace,
+        "prometheus_url": prometheus_url,
+        "jaeger_url": jaeger_url,
+        "neo4j_uri": NEO4J_URI,
+        "trace_service_starting_point": app_info.trace_service_starting_point,
+    }
+    env = {
+        "TARGET_NAMESPACE": namespace,
+        "PROMETHEUS_SERVER_URL": prometheus_url,
+        "JAEGER_URL": jaeger_url,
+        "NEO4J_URI": NEO4J_URI,
+        # The Triage reads the entry service from the graph state (run_sre_agent's parameter); the
+        # variable is set anyway because get_mcp_config passes it to the MCP servers.
+        "TRACE_SERVICE_STARTING_POINT": app_info.trace_service_starting_point,
+    }
     env_before = set(os.environ)
-    os.environ.update(
-        {"TARGET_NAMESPACE": namespace, "PROMETHEUS_SERVER_URL": prometheus_url, "JAEGER_URL": jaeger_url}
-    )
-    log(f"set TARGET_NAMESPACE={namespace} PROMETHEUS_SERVER_URL={prometheus_url} JAEGER_URL={jaeger_url}")
+    os.environ.update(env)
+    log("set " + " ".join(f"{k}={v}" for k, v in env.items()))
 
     if not check_agent_code(expected, env_before, MCP_SERVER_DIR, log):
         log("ERROR: step 3.2 failed")
@@ -258,6 +288,11 @@ def main() -> int:
         help="step 3: open the Prometheus and Jaeger tunnels and check them (3.1 direct, 3.2 via the agent's code)",
     )
     parser.add_argument(
+        "--datagraph-check",
+        action="store_true",
+        help="step 3bis (implies --telemetry-check): reload Neo4j with the app's map and check it",
+    )
+    parser.add_argument(
         "--hold",
         metavar="SECONDS",
         type=float,
@@ -306,10 +341,15 @@ def main() -> int:
     log("/get_app ->")
     print(json.dumps(app, indent=2, ensure_ascii=False))
 
-    if args.telemetry_check:
-        rc = telemetry_check(app, args.prometheus_service, args.hold)
+    if args.telemetry_check or args.datagraph_check:
+        app_info = lookup(app["namespace"])
+        if app_info is None:
+            log(f"ERROR: namespace {app['namespace']!r} is not in the per-app table (sregym_runner/app_table.py)")
+            return EXIT_UNKNOWN_APP
+        log(f"per-app table: {app_info}")
+        rc = telemetry_check(app, app_info, args.prometheus_service, args.hold, args.datagraph_check)
         if rc != EXIT_OK:
-            log(f"telemetry check failed: exiting with code {rc}, without submitting")
+            log(f"checks failed: exiting with code {rc}, without submitting")
             return rc
 
     if solution is None:
