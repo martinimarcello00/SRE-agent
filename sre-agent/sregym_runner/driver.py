@@ -1,19 +1,23 @@
 """Fake SRE-Agent driver for SREGym.
 
-Step 1 of the verification plan (project doc `driver-sregym.md`, section 9): checks the hookup
-with the conductor without running the agent.
-  - prints the interpreter, the working directory and the variables received from the conductor;
-  - waits for the "diagnosis" stage (GET /status) and reads the app info (GET /get_app);
-  - submits ONLY when asked, with --submit "TEXT" or --submit-file PATH (step 2);
-    otherwise exits without submitting.
+Verification steps of the project doc `driver-sregym.md`, section 9, without running the agent graph:
+  - step 1: prints the interpreter, the working directory and the variables received from the conductor;
+    waits for the "diagnosis" stage (GET /status) and reads the app info (GET /get_app);
+  - step 2: submits ONLY when asked, with --submit "TEXT" or --submit-file PATH;
+    otherwise exits without submitting;
+  - step 3 (--telemetry-check): opens kubectl port-forward tunnels to Prometheus and Jaeger, checks them
+    with direct HTTP queries (3.1), sets the variables the agent reads and queries the same backends
+    through the agent's own code (3.2). --hold keeps the tunnels open for manual checks.
 
-Imports no SRE-Agent module: it must run even if the agent's environment is broken.
+Imports SRE-Agent code only in step 3.2, after setting the environment: steps 1 and 2 must run even if
+the agent's environment is broken.
 
 Run from sre-agent/ as a module, so that sre-agent/ is on sys.path:
     python -m sregym_runner.driver [--submit TEXT | --submit-file PATH]
 """
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -21,6 +25,15 @@ import time
 from pathlib import Path
 
 import requests
+
+from sregym_runner.port_forward import PortForward
+from sregym_runner.telemetry_check import (
+    JAEGER,
+    OBSERVE_NAMESPACE,
+    PROMETHEUS,
+    check_agent_code,
+    check_direct,
+)
 
 # The conductor reads our stdout through a pipe (agent_launcher.py, ensure_started + _pipe_logs).
 # On a pipe Python block-buffers its output: without this line every print would show up at once,
@@ -31,9 +44,16 @@ TAG = "[sre-agent-driver]"
 
 EXIT_OK = 0  # submission accepted
 EXIT_CONDUCTOR = 1  # conductor unreachable, or not in the expected stage
+EXIT_TELEMETRY = 2  # step 3.1: tunnels not ready or telemetry backends not answering
 EXIT_BAD_INPUT = 3  # submission file missing or empty
 EXIT_NO_SUBMISSION = 4  # exited without submitting (intended in step 1); same code as mini_sre
 EXIT_SUBMIT_REJECTED = 5  # /submit returned an error (409, 503, ...)
+EXIT_AGENT_CONFIG = 6  # step 3.2: the agent's code reads wrong URLs or cannot reach the backends
+
+# sre-agent/ is the working directory (kickoff_workdir); MCP-server/ sits next to it in the repo.
+MCP_SERVER_DIR = Path(__file__).resolve().parent.parent.parent / "MCP-server"
+# Admin kubeconfig for the tunnels (D7). Not KUBECONFIG: that is SREGym's filtered one.
+ADMIN_KUBECONFIG = os.environ.get("SREGYM_RUNNER_ADMIN_KUBECONFIG", str(Path.home() / ".kube" / "config"))
 
 # Stages after which waiting for "diagnosis" is pointless.
 TERMINAL_STAGES = {"tearing_down", "done", "aborted"}
@@ -133,6 +153,66 @@ def get_app(base: str, retries: int = 6, backoff_s: float = 5) -> dict:
     raise AssertionError("unreachable")
 
 
+# ---------------------------------------------------------------- step 3: telemetry
+
+
+def telemetry_check(app: dict, prometheus_service: str, hold_s: float) -> int:
+    """Step 3: tunnels, direct queries (3.1), environment, queries through the agent's code (3.2).
+
+    The tunnels are closed when this function returns, whatever happens (ExitStack + `with`).
+    """
+    namespace = app["namespace"]
+    if not Path(ADMIN_KUBECONFIG).is_file():
+        log(f"ERROR: admin kubeconfig not found: {ADMIN_KUBECONFIG} (set SREGYM_RUNNER_ADMIN_KUBECONFIG)")
+        return EXIT_TELEMETRY
+    log(f"admin kubeconfig for the tunnels = {ADMIN_KUBECONFIG}")
+    print_kubeconfig_servers(ADMIN_KUBECONFIG)
+
+    logs_dir = Path(os.environ.get("AGENT_LOGS_DIR") or "/tmp/sregym-driver")
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    common = {"namespace": OBSERVE_NAMESPACE, "kubeconfig": ADMIN_KUBECONFIG, "log": log, "log_dir": logs_dir}
+
+    with contextlib.ExitStack() as stack:
+        try:
+            prom = stack.enter_context(
+                PortForward(name="prometheus", **{**PROMETHEUS, "service": prometheus_service}, **common)
+            )
+            jaeger = stack.enter_context(PortForward(name="jaeger", **JAEGER, **common))
+        except RuntimeError as e:
+            log(f"ERROR: {e}")
+            return EXIT_TELEMETRY
+
+        rc = _run_checks(prom.url, jaeger.url, namespace)
+
+        # The hold also follows a failed check: that is when the open tunnels are most useful by hand.
+        if hold_s > 0:
+            log(f"holding the tunnels for {hold_s:.0f} s: prometheus {prom.url}, jaeger {jaeger.url}")
+            time.sleep(hold_s)
+    return rc
+
+
+def _run_checks(prometheus_url: str, jaeger_url: str, namespace: str) -> int:
+    """Steps 3.1 and 3.2 on open tunnels. Return EXIT_OK or the code of the step that failed."""
+    if not check_direct(prometheus_url, jaeger_url, namespace, log):
+        log("ERROR: step 3.1 failed")
+        return EXIT_TELEMETRY
+    log("step 3.1 ok")
+
+    # Every variable the agent reads is set explicitly, before any import of agent code (passo [4]).
+    expected = {"target_namespace": namespace, "prometheus_url": prometheus_url, "jaeger_url": jaeger_url}
+    env_before = set(os.environ)
+    os.environ.update(
+        {"TARGET_NAMESPACE": namespace, "PROMETHEUS_SERVER_URL": prometheus_url, "JAEGER_URL": jaeger_url}
+    )
+    log(f"set TARGET_NAMESPACE={namespace} PROMETHEUS_SERVER_URL={prometheus_url} JAEGER_URL={jaeger_url}")
+
+    if not check_agent_code(expected, env_before, MCP_SERVER_DIR, log):
+        log("ERROR: step 3.2 failed")
+        return EXIT_AGENT_CONFIG
+    log("step 3.2 ok")
+    return EXIT_OK
+
+
 def read_submission_file(path: str) -> str:
     """Read the diagnosis to submit. Relative paths resolve against the working directory (kickoff_workdir).
 
@@ -172,6 +252,23 @@ def main() -> int:
         help="submit the content of PATH as the diagnosis (relative to the working directory). "
         "Preferred in the agent registry: the text never goes through the shell.",
     )
+    parser.add_argument(
+        "--telemetry-check",
+        action="store_true",
+        help="step 3: open the Prometheus and Jaeger tunnels and check them (3.1 direct, 3.2 via the agent's code)",
+    )
+    parser.add_argument(
+        "--hold",
+        metavar="SECONDS",
+        type=float,
+        default=0,
+        help="with --telemetry-check: keep the tunnels open this long before closing them (manual checks)",
+    )
+    parser.add_argument(
+        "--prometheus-service",
+        default=PROMETHEUS["service"],
+        help="Service name for the Prometheus tunnel (a wrong one gives the negative test of step 3)",
+    )
     args = parser.parse_args()
 
     started = time.monotonic()
@@ -208,6 +305,12 @@ def main() -> int:
         return EXIT_CONDUCTOR
     log("/get_app ->")
     print(json.dumps(app, indent=2, ensure_ascii=False))
+
+    if args.telemetry_check:
+        rc = telemetry_check(app, args.prometheus_service, args.hold)
+        if rc != EXIT_OK:
+            log(f"telemetry check failed: exiting with code {rc}, without submitting")
+            return rc
 
     if solution is None:
         log("no submission (step 1): exiting. The conductor will record the attempt as incomplete.")
