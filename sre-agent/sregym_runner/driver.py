@@ -340,6 +340,12 @@ def main() -> int:
     log("starting")
     print_environment()
 
+    # S1 ([7bis], point 1): decide LangSmith tracing before anything can import the agent's config.
+    # Imported here, not at the top: the fake driver of step 1 must start even with a broken agent env.
+    from sregym_runner.langsmith_setup import configure_tracing
+
+    configure_tracing(log)
+
     # Read the file before talking to the conductor, so a wrong path fails fast and visibly.
     solution = args.submit
     if args.submit_file is not None:
