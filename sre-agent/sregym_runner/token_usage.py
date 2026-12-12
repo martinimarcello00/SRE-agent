@@ -22,24 +22,35 @@ from langchain_core.callbacks import get_usage_metadata_callback
 
 # USD per 1M tokens, standard processing (no Batch/Flex/Fast discounts).
 # Source: OpenAI model pages, "Text tokens" pricing, checked on 12 Dec 2026:
-#   https://developers.openai.com/api/docs/models/gpt-5-mini
-#   https://developers.openai.com/api/docs/models/gpt-5.1
-# Both models are marked "Deprecated" there; the general pricing page no longer lists them.
-PRICE_SOURCE = "developers.openai.com/api/docs/models/{gpt-5-mini,gpt-5.1}, checked 2026-12-12"
+#   https://developers.openai.com/api/docs/models/gpt-5-mini   (shut down on 11 Dec 2026)
+#   https://developers.openai.com/api/docs/models/gpt-5.1      (deprecated, shutdown 1 Apr 2027)
+#   https://developers.openai.com/api/docs/models/gpt-6.1-terra (replacement of gpt-5-mini; also lists
+#     cache writes at $1.25/1M, not modelled here: usage_metadata does not report them separately)
+#   https://developers.openai.com/api/docs/models/gpt-5.4-mini, .../gpt-5.6-terra (candidates, 12 Dec 2026)
+PRICE_SOURCE = "developers.openai.com/api/docs/models/{gpt-5-mini,gpt-5.1,gpt-6.1-terra,gpt-5.4-mini,gpt-5.6-terra}, checked 2026-12-12"
 PRICES_PER_MTOK: dict[str, dict[str, float]] = {
     "gpt-5-mini": {"input": 0.25, "cached_input": 0.025, "output": 2.00},
     "gpt-5.1": {"input": 1.25, "cached_input": 0.125, "output": 10.00},
+    "gpt-6.1-terra": {"input": 1.00, "cached_input": 0.05, "output": 5.00},
+    "gpt-5.4-mini": {"input": 0.75, "cached_input": 0.075, "output": 4.50},
+    "gpt-5.6-terra": {"input": 2.00, "cached_input": 0.20, "output": 12.00},
 }
 
 _SNAPSHOT_SUFFIX = re.compile(r"-\d{4}-\d{2}-\d{2}$")
 
 
-async def run_with_usage(coro_fn: Callable[..., Awaitable[Any]], *args: Any, **kwargs: Any) -> tuple[Any, dict]:
+async def run_with_usage(
+    coro_fn: Callable[..., Awaitable[Any]], *args: Any, _usage_sink: dict | None = None, **kwargs: Any
+) -> tuple[Any, dict]:
     """Await coro_fn(*args, **kwargs) inside the usage callback; return (its result, raw usage per model).
 
     The coroutine is created inside the `with`, so everything it starts inherits the callback.
+    `_usage_sink`, if given, receives the handler under "handler" as soon as counting starts: when the run
+    is interrupted (timeout, SIGTERM, exception) the caller can still read the tokens spent so far.
     """
     with get_usage_metadata_callback() as cb:
+        if _usage_sink is not None:
+            _usage_sink["handler"] = cb
         result = await coro_fn(*args, **kwargs)
     return result, dict(cb.usage_metadata)
 
