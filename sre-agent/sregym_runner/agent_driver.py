@@ -446,7 +446,7 @@ def main() -> None:
     parser.add_argument(
         "--agent-model",
         default=None,
-        help="model of the agent's LLM client (GPT5_MINI), e.g. gpt-6.1-terra; default: the one in the agent's code",
+        help="model of the agent's LLM client (GPT5_MINI), e.g. gpt-5.4-mini; default: the one in the agent's code",
     )
     parser.add_argument("--responses-api", action="store_true", help="use OpenAI's Responses API for the agent's LLM client")
     parser.add_argument("--reasoning-effort", default=None, help="reasoning effort for the agent's LLM client (default: the model's)")
