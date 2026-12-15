@@ -73,12 +73,52 @@ Events:
 # a header keeping other children stays
 assert scrub("Init Containers:\n  wait-for-flagd:\n    Image: busybox\n  wait-for-kafka:\n    Image: busybox") == \
     "Init Containers:\n  wait-for-kafka:\n    Image: busybox"
-# no flagd, no change (Hotel Reservation / Social Network outputs stay byte-identical)
+# Chaos Mesh, real events of a dev run in the tool's default json: they name the target pod; the pod's own events stay
+chaos = json.dumps({"events": [
+    {"type": "Normal", "reason": "Applied", "message": "Successfully apply chaos for test-hotel-reservation/search-5c64c8f5bc-lgmq4",
+     "involvedObject": {"kind": "NetworkChaos", "name": "dev-chaos", "namespace": "test-hotel-reservation"}},
+    {"type": "Normal", "reason": "Started", "message": "Experiment has started",
+     "involvedObject": {"kind": "NetworkChaos", "name": "dev-chaos", "namespace": "test-hotel-reservation"}},
+    {"type": "Normal", "reason": "Started", "message": "Started container hotel-reserv-search",
+     "involvedObject": {"kind": "Pod", "name": "search-5c64c8f5bc-lgmq4", "namespace": "test-hotel-reservation"}}]})
+assert [e["message"] for e in json.loads(scrub(chaos))["events"]] == ["Started container hotel-reserv-search"]
+# describe of the target of a pod failure (past run): the annotation names fault and target; the pause image, the symptom, stays
+failed = """Name:             user-66d5d6f874-std9b
+Labels:           io.kompose.service=user
+Annotations:      chaos-mesh-pod-kill-pod-failure-hotel-reserv-user-normal-image: yinfangchen/hotelreservation:latest
+                  kompose.cmd: kompose convert
+Status:           Running
+Containers:
+  hotel-reserv-user:
+    Image:         gcr.io/google-containers/pause:latest
+    State:          Waiting
+      Reason:       CrashLoopBackOff"""
+assert scrub(failed) == """Name:             user-66d5d6f874-std9b
+Labels:           io.kompose.service=user
+Status:           Running
+Containers:
+  hotel-reserv-user:
+    Image:         gcr.io/google-containers/pause:latest
+    State:          Waiting
+      Reason:       CrashLoopBackOff"""
+# the same pod as yaml: only that annotation goes
+failed = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "user-1", "annotations": {
+    "chaos-mesh-pod-kill-pod-failure-hotel-reserv-user-normal-image": "yinfangchen/hotelreservation:latest", "kompose.cmd": "kompose convert"}}}
+assert yaml.safe_load(scrub(yaml.safe_dump(failed)))["metadata"] == {"name": "user-1", "annotations": {"kompose.cmd": "kompose convert"}}
+# Hotel Reservation, in every run: the ConfigMaps with the scripts that revoke the database users, and the volume that mounts them
+maps = json.dumps({"items": [{"name": "failure-admin-geo", "kind": "ConfigMap"}, {"name": "mongo-geo-script", "kind": "ConfigMap"}]})
+assert [m["name"] for m in json.loads(scrub(maps))["items"]] == ["mongo-geo-script"]
+mongo = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "mongodb-geo-1"}, "spec": {
+    "containers": [{"name": "hotel-reserv-geo-mongo", "volumeMounts": [{"mountPath": "/data/db", "name": "geo"}, {"mountPath": "/scripts", "name": "failure-script"}]}],
+    "volumes": [{"name": "geo"}, {"configMap": {"name": "failure-admin-geo"}, "name": "failure-script"}]}}
+assert yaml.safe_load(scrub(yaml.safe_dump(mongo)))["spec"] == {
+    "containers": [{"name": "hotel-reserv-geo-mongo", "volumeMounts": [{"mountPath": "/data/db", "name": "geo"}]}], "volumes": [{"name": "geo"}]}
+# nothing to hide, no change (Hotel Reservation / Social Network outputs stay byte-identical)
 assert scrub("NAME   AGE\nfrontend-1   2d") == "NAME   AGE\nfrontend-1   2d"
 
 
 async def server(_):
-    raise AssertionError("a call naming flagd must not reach the cluster")
+    raise AssertionError("a call naming the injection must not reach the cluster")
 
 
 def call(server_name, **args):
@@ -88,4 +128,6 @@ def call(server_name, **args):
 blocked = call("kubernetes", resourceType="configmaps", name="flagd-config", namespace="astronomy-shop")
 assert json.loads(blocked.content[0].text) == {"error": "Resource configmaps/flagd-config not found", "status": "not_found"}
 assert "not_found" in call("kubernetes", resourceType="pods", labelSelector="app.kubernetes.io/name=flagd").content[0].text
+assert "not_found" in call("kubernetes", resourceType="configmap", name="failure-admin-rate", output="yaml").content[0].text
+assert "not_found" in call("kubernetes", resourceType="networkchaos", allNamespaces=True).content[0].text
 print("ok")
