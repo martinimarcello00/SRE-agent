@@ -64,3 +64,29 @@ class EvaluationResult(BaseModel):
     """Evaluation result for an RCA diagnosis."""
     score: int = Field(..., ge=1, le=5, description="Numeric evaluation score (1-5)")
     reasoning: str = Field(..., description="Very short reasoning for the score (1-2 sentences max)")
+
+class Hypothesis(BaseModel):
+    """A candidate root cause from the triage-verifier (architecture Q), confirmed or refuted by an RCA worker."""
+    service: str = Field(..., description="Exact name of the service, database or cache, as written in the snapshot")
+    status: Literal["probable", "to_investigate", "added"] = Field(
+        ..., description="probable: the facts point to it; to_investigate: plausible, not yet supported; "
+                         "added: not suspected by the detector, but a fact in the snapshot points to it")
+    claim: str = Field(..., description="What is wrong with it, in one sentence, citing the facts")
+    alternative: str = Field(..., description="The rival explanation of the same facts")
+    discriminating_check: str = Field(..., description="The observation that would refute the claim")
+    suggested_tools: List[str] = Field(default_factory=list, description="Tools for the discriminating check")
+
+
+class Discarded(BaseModel):
+    """A service of the snapshot the triage-verifier considered and dropped."""
+    service: str = Field(..., description="Exact name, as written in the snapshot")
+    reason: str = Field(..., description="Why it is not a likely root cause")
+
+
+class TriageDecision(BaseModel):
+    """The triage-verifier's output (architecture Q): is there a fault now, and where could its root cause be."""
+    rationale: str = Field(..., description="The facts of the snapshot the decision rests on")
+    incident: bool = Field(..., description="Whether the application has a fault now")
+    confidence: Literal["low", "medium", "high"] = Field(..., description="Confidence in the incident decision")
+    hypotheses: List[Hypothesis] = Field(default_factory=list, description="Candidate root causes, most likely first; empty without a fault")
+    discarded: List[Discarded] = Field(default_factory=list, description="Services considered and dropped")
