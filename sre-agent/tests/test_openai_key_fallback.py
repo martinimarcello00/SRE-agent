@@ -7,6 +7,8 @@ from types import ModuleType
 
 import httpx
 import openai
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_openai import ChatOpenAI
 
 fake_dotenv = ModuleType("dotenv")
@@ -15,7 +17,7 @@ sys.modules["dotenv"] = fake_dotenv
 
 KEYS = {"OPENAI_API_KEY": "k1", "OPENAI_ADMIN_API_KEY": "a1", "OPENAI_API_KEY_FALLBACK": "k2",
         "OPENAI_ADMIN_API_KEY_FALLBACK": "a2", "OPENAI_API_KEY_FALLBACK_2": "k3", "OPENAI_ADMIN_API_KEY_FALLBACK_2": "a3"}
-usage = {}  # gpt-5-mini tokens used today, by admin key
+usage = {}  # MODEL tokens used today, by admin key
 
 
 def load_settings(**env):
@@ -69,15 +71,19 @@ def fake_generate(self, *_, **__):
         if other_worker:  # a parallel worker hits the same error and switches while this call is in flight
             s.select_openai_key(0)
         raise quota_error()
-    return key
+    return ChatResult(generations=[ChatGeneration(message=AIMessage([{"type": "text", "text": key}]))])  # Responses API blocks
+
+
+def answered_by(settings):
+    return settings.GPT5_MINI._generate([]).generations[0].message.content  # the blocks come back as a plain string
 
 
 ChatOpenAI._generate = fake_generate
 s = load_settings(**KEYS)
-assert s.GPT5_MINI._generate([]) == "k2" and active(s)[0] == "k2"
+assert answered_by(s) == "k2" and active(s)[0] == "k2"
 assert s.select_openai_key() and active(s)[0] == "k2"
 
 # two parallel workers: the second one retries on key 2, it does not switch again to key 3
 other_worker, s = True, load_settings(**KEYS)
-assert s.GPT5_MINI._generate([]) == "k2" and active(s)[0] == "k2"
+assert answered_by(s) == "k2" and active(s)[0] == "k2"
 print("ok")

@@ -2,6 +2,7 @@
 import logging
 import os
 import threading
+import warnings
 
 import openai
 from dotenv import load_dotenv
@@ -24,6 +25,17 @@ sys.path.insert(0, mcp_server_path)
 
 logger = logging.getLogger(__name__)
 
+# openai 2.x warns while serializing every parsed Responses result (dozens of lines per structured output): harmless
+warnings.filterwarnings("ignore", message="Pydantic serializer warnings", category=UserWarning)
+
+
+def _text_content(result):
+    """The Responses API gives the text as a list of blocks: back to the plain string gpt-5-mini gave via Chat Completions."""
+    for generation in result.generations:
+        if isinstance(generation.message.content, list):
+            generation.message.content = generation.message.text()
+    return result
+
 
 class ChatOpenAIWithFallback(ChatOpenAI):
     """ChatOpenAI that switches to another key and retries once when the quota is exhausted mid-run."""
@@ -32,7 +44,7 @@ class ChatOpenAIWithFallback(ChatOpenAI):
     def _generate(self, *args: Any, **kwargs: Any):
         key_used, index_used = self.openai_api_key, _active_key_index
         try:
-            return super()._generate(*args, **kwargs)
+            return _text_content(super()._generate(*args, **kwargs))
         except openai.RateLimitError as exc:
             if exc.code != "insufficient_quota":
                 raise
@@ -41,11 +53,16 @@ class ChatOpenAIWithFallback(ChatOpenAI):
             if self.openai_api_key == key_used:
                 raise
             logger.warning("OpenAI quota exhausted mid-run: retrying %s with another key.", self.model_name)
-            return super()._generate(*args, **kwargs)
+            return _text_content(super()._generate(*args, **kwargs))
 
 
 # LLM Configuration
-GPT5_MINI = ChatOpenAIWithFallback(model="gpt-5-mini")
+# gpt-5-mini was shut down (model_not_found from 18/12/2026). gpt-5.4-mini replaces it, set to gpt-5-mini's defaults:
+# medium reasoning effort and verbosity (gpt-5.4-mini's own default effort is none). Through the Responses API: on
+# Chat Completions gpt-5.4-mini refuses function tools unless the effort is none
+MODEL = "gpt-5.4-mini"
+GPT5_MINI = ChatOpenAIWithFallback(model=MODEL, reasoning_effort="medium", verbosity="medium",
+                                   use_responses_api=True)
 
 GPT5_1 = ChatOpenAIWithFallback(model="gpt-5.1")
 
@@ -54,7 +71,7 @@ _exhausted_keys: set[int] = set()  # pairs that got insufficient_quota: out of c
 
 
 def select_openai_key(exhausted_index: int | None = None) -> bool:
-    """Activate the first key pair of OPENAI_KEY_CHAIN, in priority order, under its daily gpt-5-mini token limit.
+    """Activate the first key pair of OPENAI_KEY_CHAIN, in priority order, under its daily token limit for MODEL.
 
     The usage is read with each pair's admin key (both keys required) and restarts at 00:00 UTC, so a pair over its
     limit becomes usable again the next day.
@@ -69,9 +86,9 @@ def select_openai_key(exhausted_index: int | None = None) -> bool:
         for index, (name, key, admin_key, limit) in enumerate(OPENAI_KEY_CHAIN):
             if not key or not admin_key or index in _exhausted_keys:
                 continue
-            used = get_today_model_usage(model_name="gpt-5-mini", admin_api_key=admin_key)["total_tokens"]
-            logger.info("OpenAI key pair %d/%d (%s): %d/%d gpt-5-mini tokens used today.",
-                        index + 1, len(OPENAI_KEY_CHAIN), name, used, limit)
+            used = get_today_model_usage(model_name=MODEL, admin_api_key=admin_key)["total_tokens"]
+            logger.info("OpenAI key pair %d/%d (%s): %d/%d %s tokens used today.",
+                        index + 1, len(OPENAI_KEY_CHAIN), name, used, limit, MODEL)
             if used < limit:
                 break
         else:
@@ -104,7 +121,7 @@ RCA_TASKS_PER_ITERATION = int(os.environ.get("RCA_TASKS_PER_ITERATION", 3))
 # Trace service starting point for investigations
 TRACE_SERVICE_STARTING_POINT = os.environ.get("TRACE_SERVICE_STARTING_POINT", "frontend")
 
-# Daily OpenAI token limit (gpt-5-mini) of the primary and first fallback key, and of the second fallback key
+# Daily OpenAI token limit (MODEL) of the primary and first fallback key, and of the second fallback key
 MAX_DAILY_OPENAI_TOKEN_LIMIT = int(os.environ.get("MAX_DAILY_OPENAI_TOKEN_LIMIT", 2_250_000))
 MAX_DAILY_OPENAI_TOKEN_LIMIT_FALLBACK_2 = int(os.environ.get("MAX_DAILY_OPENAI_TOKEN_LIMIT_FALLBACK_2", 3_000_000))
 
