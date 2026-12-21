@@ -5,9 +5,12 @@ Run from sre-agent/ (settle, segments and rates come from the pilot):
 
 Each attempt is saved under <out>/<app>/<kind>/<scenario>__r<rep>/attempt-<n>/ and is complete when its meta.json exists.
 Nothing here interprets the data: the builder in the MCP repo (anomaly/build.py) reads these files.
+
+With --arms the agents work on the runs: Orcrist starts with the load and its first new alarm starts them (arms.py):
+  ... --clean 0 --dev-reps 0 --reps 3 --arms A.json B.json --detector-python /path/to/the/detector/env/bin/python
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import gzip
 import json
 import logging
@@ -373,8 +376,11 @@ def provenance(aiopslab_dir, sre_agent_dir):
     }
 
 
-def run_once(run, attempt_dir, args, deps):
-    """One attempt: cluster, gate after the injection, observation, export. The cluster is deleted whatever happens."""
+def run_once(run, attempt_dir, args, deps, agents=lambda run, attempt_dir: nullcontext(lambda meta: None)):
+    """One attempt: cluster, gate after the injection, observation, export. The cluster is deleted whatever happens.
+
+    agents(run, attempt_dir): what works on the app meanwhile (arms.agents), nothing by default. It lives from before the
+    deploy to the end of the observation and gives what to call after the gate."""
     scenario, attempt_dir = run["scenario"], Path(attempt_dir)
     namespace = scenario["target_namespace"]
     observe_s = args.observe_clean if run["kind"] == "clean" else args.observe
@@ -397,7 +403,7 @@ def run_once(run, attempt_dir, args, deps):
         deps.refresh_config()
         try:
             # Jaeger's counters are sampled from before the deploy: the load starts inside AIOpsLab's setup
-            with deps.jaeger_watch(namespace) as jaeger_samples:
+            with deps.jaeger_watch(namespace) as jaeger_samples, agents(run, attempt_dir) as launch_agents:
                 ok = deps.setup(problem_id=scenario["aiopslab_command"], setup_timeout=int(scenario.get("setup_timeout", SETUP_TIMEOUT_S)) + args.settle,
                                 fault_duration=scenario.get("fault_duration"))
                 if not ok:
@@ -409,6 +415,7 @@ def run_once(run, attempt_dir, args, deps):
                 if meta["gate_failures"]:  # no observation: the run is already invalid, what follows only explains why
                     meta["reason"] = f"readiness gate: {sorted(meta['gate_failures'])}"
                 else:
+                    launch_agents(meta)
                     deps.sleep(max(0.0, meta["run_meta"]["t_injected"] + observe_s - deps.now()))
             t_load = meta["run_meta"].get("t_workload", meta["run_meta"]["t_inject"])
             meta["jaeger_counters"] = {"samples": len(jaeger_samples), "end": jaeger_samples[-1][1] if jaeger_samples else None,
@@ -566,11 +573,16 @@ def parse_args(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--max-attempts", type=int, default=3)
     p.add_argument("--only", help="keep only the runs whose id contains this text")
+    p.add_argument("--arms", nargs="+", type=lambda v: Path(v).resolve(), metavar="JSON",
+                   help="agent configurations that investigate each fault, started together at the detector's first new alarm")
+    p.add_argument("--detector-python", help="with --arms: the python with torch that runs anomaly.detector of MCP-server")
     p.add_argument("--dry-run", action="store_true", help="print the plan and the machine time, then exit")
     args = p.parse_args(argv)
     args.mixes = args.mixes or list(range(MIXES[args.app]))
     if max(args.mixes) >= MIXES[args.app] or min(args.mixes) < 0:
         p.error(f"--mixes: the {args.app} wrk2 script has mixes 0..{MIXES[args.app] - 1}")
+    if args.arms and not args.detector_python:
+        p.error("--arms needs --detector-python")
     if len(args.split) != 3:
         p.error("--split needs train,val,test")
     unseen = [r for r in range(1, args.clean + 1) if clean_split(r, args.split, args.unseen_sessions, args.added_split) == "test-unseen"]
@@ -598,7 +610,18 @@ def main(argv=None):
     # The runner uses whatever is checked out in AIOPSLAB_DIR: refuse a checkout without the collection environment
     subprocess.run(["git", "-C", str(deps.aiopslab_dir), "merge-base", "--is-ancestor", REQUIRED_AIOPSLAB_COMMIT, "HEAD"], check=True)
     root = args.out / args.app
-    left = collect(plan, root, args.max_attempts, lambda run, attempt_dir: run_once(run, attempt_dir, args, deps))
+    execute = lambda run, attempt_dir: run_once(run, attempt_dir, args, deps)
+    if args.arms:
+        from config import select_openai_key
+        from experiments_runner import arms
+        from experiments_runner.automated_datagraph import update_datagraph_for_scenario
+        arms.check(args)
+        update_datagraph_for_scenario(APPS[args.app])  # the agents' tools read it from Neo4j
+
+        def execute(run, attempt_dir):
+            arms.wait_for_quota(select_openai_key)
+            return run_once(run, attempt_dir, args, deps, lambda run, folder: arms.agents(run, folder, args.app, args, _kubectl))
+    left = collect(plan, root, args.max_attempts, execute)
     logger.info("Done: %d valid, still not valid: %s", sum(not v for v in left.values()), [k for k, v in left.items() if v])
 
 

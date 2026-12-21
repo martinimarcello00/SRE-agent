@@ -399,6 +399,35 @@ d, log = deps()
 _, meta, _ = attempt(d, {**run, "kind": "clean", "id": "clean/noop__r12", "rep": 12})
 assert meta["split"] == "test-unseen" and meta["rates"] == [20] and meta["schedule"].split(":")[1] == "20"  # load never seen in training
 
+# --arms: the agents live from before the deploy to the end of the observation, and start after the gate; a reason they leave
+# makes the run invalid, exported all the same
+def attempt_with_agents(d, log, reason=None):
+    @contextmanager
+    def agents(run, folder):
+        log.append("agents-open")
+        yield lambda meta: (log.append("launch"), meta.update(reason=reason))
+        log.append("agents-close")
+
+    folder = Path(tempfile.mkdtemp()) / run["id"] / "attempt-1"
+    folder.mkdir(parents=True)
+    return c.run_once(run, folder, args, d, agents)
+
+
+d, log = deps()
+assert attempt_with_agents(d, log) == "valid"
+assert [e if isinstance(e, str) else e[0] for e in log][1:11] == ["watch-open", "agents-open", "setup", "pf-open", "gate", "pf-close", "launch", "sleep", "agents-close", "watch-close"]
+d, log = deps()
+assert attempt_with_agents(d, log, "agents: q crashed") == "invalid" and "prom" in log and "cleanup" in log
+d, log = deps(gate=lambda s: {"C10": "no traffic"})
+assert attempt_with_agents(d, log) == "invalid" and "launch" not in log and "agents-close" in log
+hotel = ["--app", "hotel", "--out", "/r", "--rates", "10", "--clean", "0"]
+assert c.parse_args([*hotel, "--arms", "a.json", "b.json", "--detector-python", "/p"]).arms[1].is_absolute() and c.parse_args(hotel).arms is None
+try:
+    c.parse_args([*hotel, "--arms", "a.json"])
+    raise AssertionError("accepted --arms without the detector's python")
+except SystemExit:
+    pass
+
 d, log = deps(gate=lambda s: {"C10": "only 134 B/s at frontend"})
 result, meta, _ = attempt(d)
 assert result == "invalid" and meta["reason"] == "readiness gate: ['C10']" and meta["gate_failures"]["C10"]
