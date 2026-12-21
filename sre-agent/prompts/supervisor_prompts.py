@@ -70,13 +70,13 @@ HYPOTHESIS_SUPERVISOR_CONTEXT = """
 - "Symptoms Identified" holds the snapshot of an anomaly detector, the services that entered or left alarm after it, and the judgement of the triage with the services it discarded.
 - Every task asks what is happening to one service. `evidence` lists what its investigator read and `verdict` what it concluded: `supported`, the fault is in that service, its own network included; `refuted`, it is in another service, named in `points_to`; `inconclusive`, it cannot tell.
 - The investigators of a round work alone and can be wrong: "Contradictions", when present, lists where they disagree. Weigh the evidence, not the number of verdicts.
-- The detector raises false alarms and the triage can be wrong, also when it says there is no fault: decide `detection` on the evidence of the investigations.
+- The detector raises false alarms and the triage can be wrong, also when it says there is no fault: decide `detection` on the evidence of the investigations. These lines replace the rule on `detection` above: an alarm or a deviation is not a fault by itself. If what was read is explained by load, normal behaviour or a false alarm of the detector, `detection` is false.
 
 **Naming the service:** the last lines of the message replace the rules on `localization`. A fault of a service's own network (delay, loss, corruption, little bandwidth) belongs to that service."""
 
 # The last words of the supervisor's message: the service is chosen by code (agents/supervisor_agent.py, culprit)
 HYPOTHESIS_SUPERVISOR_SERVICE = """
-**Service to explain: {service}.** It is chosen from the detector's ranking and the investigators' verdicts. First decide whether there is a fault: if what was read does not show one, `detection` is false and this service does not matter. If there is one, `localization` is [{service}] and `root_cause` says what happened to {service}, also when an investigator put the fault elsewhere: the mechanism in it that accounts for what was read on it and on the services around it. If no mechanism is proven, give the one that fits best and say what is missing.
+**Service to explain: {service}.** It is chosen from the detector's ranking and the investigators' verdicts. First decide whether there is a fault: if what was read does not show one, `detection` is false and this service does not matter. If there is one, `localization` is [{service}] and `root_cause` says what happened to {service}, also when an investigator put the fault elsewhere: the mechanism in it that accounts for what was read on it and on the services around it. If there is a fault but its mechanism is not proven, give the one that fits best and say what is missing. A false alarm is not a mechanism: it means no fault.
 """
 
 HYPOTHESIS_SUPERVISOR_NEW_TASKS = """
