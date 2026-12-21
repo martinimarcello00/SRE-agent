@@ -26,7 +26,7 @@ def submit_final_diagnosis(diagnosis: str, reasoning: str) -> str:
 
 fake_tools = ModuleType("tools")
 fake_tools.TOOLS = [kubectl_get]
-fake_tools.submit_final_diagnosis = submit_final_diagnosis
+fake_tools.submit_final_diagnosis = fake_tools.submit_verdict = submit_final_diagnosis
 fake_tools.get_mcp_tools = None
 sys.modules["tools"] = fake_tools
 
@@ -79,6 +79,9 @@ try:
     raise AssertionError("unknown architecture accepted")
 except ValueError:
     pass
+
+from config import settings  # noqa: E402
+assert "get_anomalies" not in settings.TOOLS_ALLOWED and "ANOMALY_SNAPSHOT" not in settings.MCP_CONFIG["cluster_api"]["env"]
 
 launch_experiment.get_experiment_metrics = lambda *_, **__: {}  # needs LangSmith
 exported = launch_experiment.export_json_results(

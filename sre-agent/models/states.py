@@ -18,6 +18,9 @@ class TriageAgentState(TypedDict):
     problematic_traces: dict
     symptoms: List[Symptom]
     triage_analysis: NotRequired[dict]
+    evidence: NotRequired[str]
+    info_graph: NotRequired[dict]
+    triage_decision: NotRequired[dict]
     prompts_config: Dict[str, str]
 
 
@@ -29,6 +32,9 @@ class PlannerAgentState(TypedDict):
     target_namespace: str
     symptoms: List[Symptom]
     rca_tasks: List[RCATask]
+    tasks_to_be_executed: NotRequired[List[int]]
+    info_graph: NotRequired[dict]
+    triage_decision: NotRequired[dict]
     prompts_config: Dict[str, str]
 
 
@@ -43,10 +49,12 @@ class RcaAgentState(TypedDict):
     rca_output: dict
     rca_analyses_list: list[dict]
     rca_prompts_config: Dict[str, str]
+    rca_card: NotRequired[str]  # hypothesis only: the detector's graph around the target
     
 
 class SupervisorAgentState(TypedDict):
     """State for the Supervisor Agent"""
+    architecture: NotRequired[str]
     app_name: str
     app_summary: str
     symptoms: List[Symptom]
@@ -54,6 +62,9 @@ class SupervisorAgentState(TypedDict):
     final_report: dict
     rca_tasks: List[RCATask]
     tasks_to_be_executed: List[int]
+    info_graph: NotRequired[dict]
+    triage_decision: NotRequired[dict]
+    new_tasks_used: NotRequired[bool]
     prompts_config: Dict[str, str]
 
 
@@ -71,7 +82,15 @@ class SreParentState(TypedDict):
     problematic_metrics: dict
     problematic_traces: dict
     symptoms: List[Symptom]
-    triage_analysis: NotRequired[dict]  # agentic_triage only: tool stats and message history
+    triage_analysis: NotRequired[dict]  # agentic_triage and hypothesis only: tool stats and message history
+
+    # Anomaly detector (evidence "orcrist" only)
+    evidence: NotRequired[str]
+    info_graph: NotRequired[dict]  # its snapshot: ranking, graph and the graph's text
+
+    # Architecture "hypothesis" only
+    triage_decision: NotRequired[dict]  # the triage-verifier's judgement, hypotheses and discarded services
+    new_tasks_used: NotRequired[bool]  # the supervisor may open new tasks once
 
     # Planner agent
     rca_tasks: List[RCATask]

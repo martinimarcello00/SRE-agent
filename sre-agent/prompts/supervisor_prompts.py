@@ -62,3 +62,23 @@ These are the tasks planned but NOT yet completed:
 
 Based on all the above information, provide a comprehensive root cause diagnosis.
 """
+
+# Architecture Q: added to the supervisor's prompt, which stays the one above
+HYPOTHESIS_SUPERVISOR_CONTEXT = """
+
+**What you receive in this investigation:**
+- "Symptoms Identified" holds the snapshot of an anomaly detector, the services that entered or left alarm after it, and the judgement of the triage with the services it discarded.
+- Every task asks what is happening to one service. `evidence` lists what its investigator read and `verdict` what it concluded: `supported`, the fault is in that service, its own network included; `refuted`, it is in another service, named in `points_to`; `inconclusive`, it cannot tell.
+- The investigators of a round work alone and can be wrong: "Contradictions", when present, lists where they disagree. Weigh the evidence, not the number of verdicts.
+- The detector raises false alarms and the triage can be wrong, also when it says there is no fault: decide `detection` on the evidence of the investigations.
+
+**Naming the service:** the last lines of the message replace the rules on `localization`. A fault of a service's own network (delay, loss, corruption, little bandwidth) belongs to that service."""
+
+# The last words of the supervisor's message: the service is chosen by code (agents/supervisor_agent.py, culprit)
+HYPOTHESIS_SUPERVISOR_SERVICE = """
+**Service to explain: {service}.** It is chosen from the detector's ranking and the investigators' verdicts. First decide whether there is a fault: if what was read does not show one, `detection` is false and this service does not matter. If there is one, `localization` is [{service}] and `root_cause` says what happened to {service}, also when an investigator put the fault elsewhere: the mechanism in it that accounts for what was read on it and on the services around it. If no mechanism is proven, give the one that fits best and say what is missing.
+"""
+
+HYPOTHESIS_SUPERVISOR_NEW_TASKS = """
+
+**New tasks (once):** if the investigation is incomplete and no pending task would close the gap, for example because the hypotheses are refuted or the evidence leads to a service nobody has investigated, you may open at most 2 new hypotheses in `new_tasks`. They can also go back to a service its investigator did not support, when other evidence points to it: give the opposite explanation of what was read. They start at once. You can do it only once: if a pending task is enough, request that one instead."""

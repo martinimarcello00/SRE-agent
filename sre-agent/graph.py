@@ -12,7 +12,16 @@ from agents import (
     supervisor_agent_graph
 )
 
+from prompts import HYPOTHESIS_RCA_REGISTER
+from utils import service_card
+
 logger = logging.getLogger(__name__)
+
+def hypothesis_state(state: SreParentState) -> dict:
+    """What the supervisor of architecture Q reads besides F's keys; nothing for the other architectures."""
+    if state.get("architecture") != "hypothesis":
+        return {}
+    return {k: state[k] for k in ("architecture", "info_graph", "triage_decision", "new_tasks_used") if k in state}
 
 def update_rca_task_status(state: SreParentState) -> dict:
     """Update the status of RCA tasks from 'pending' to 'in_progress' before sending to RCA agents.
@@ -132,7 +141,7 @@ def rca_router(state: SreParentState) -> list[Send]:
             "rca_analyses_list": [],
             "prompts_config": state.get("prompts_config", {})
         }
-        return [Send("supervisor_agent", supervisor_input)]
+        return [Send("supervisor_agent", supervisor_input | hypothesis_state(state))]
 
     # Determine tasks to run this iteration
     if tasks_to_be_executed:
@@ -160,7 +169,7 @@ def rca_router(state: SreParentState) -> list[Send]:
             "rca_analyses_list": state.get("rca_analyses_list", []), # Pass existing analyses
             "prompts_config": state.get("prompts_config", {})
         }
-        return [Send("supervisor_agent", supervisor_input)]
+        return [Send("supervisor_agent", supervisor_input | hypothesis_state(state))]
     
     if not selected_tasks:
         # This can happen if tasks_to_be_executed was empty and all tasks were already pending
@@ -178,7 +187,7 @@ def rca_router(state: SreParentState) -> list[Send]:
                 "rca_analyses_list": state.get("rca_analyses_list", []),
                 "prompts_config": state.get("prompts_config", {})
             }
-            return [Send("supervisor_agent", supervisor_input)]
+            return [Send("supervisor_agent", supervisor_input | hypothesis_state(state))]
 
 
     # Create parallel RCA investigations for selected tasks
@@ -195,6 +204,10 @@ def rca_router(state: SreParentState) -> list[Send]:
             "rca_analyses_list": [],
             "rca_prompts_config": state.get("prompts_config", {})
         }
+        if state.get("architecture") == "hypothesis":
+            rca_input_state["rca_card"] = service_card(state["info_graph"], task.target_resource)
+            if facts := [f"- {e}" for a in state.get("rca_analyses_list", []) for e in a["evidence"]]:  # the rounds before this one
+                rca_input_state["rca_card"] += HYPOTHESIS_RCA_REGISTER.format(facts="\n".join(facts))
         parallel_rca_calls.append(Send("rca_agent", rca_input_state))
 
     logger.info(f"RCA Router: Starting {len(parallel_rca_calls)} parallel RCA agent workers for tasks: {[t.priority for t in selected_tasks]}")

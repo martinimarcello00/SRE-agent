@@ -12,6 +12,7 @@ import json
 from typing import Optional
 from langsmith import Client
 import os
+import uuid
 from datetime import datetime
 import logging
 from dotenv import load_dotenv
@@ -29,6 +30,7 @@ logging.getLogger("mcp.client.streamable_http").setLevel(logging.WARNING)
 from graph import parent_graph
 from models import SreParentState
 from agents import react_baseline_graph
+from utils import read_snapshot
 
 async def run_sre_agent(
     app_name: str,
@@ -40,7 +42,8 @@ async def run_sre_agent(
     agent_configuration_name: Optional[str] = None,
     agent_id: Optional[str] = None,
     prompts_config: Optional[dict[str, str]] = None,
-    architecture: Optional[str] = None
+    architecture: Optional[str] = None,
+    evidence: Optional[str] = None
 ) -> tuple[dict, float]:
     """Execute the complete SRE agent workflow.
     
@@ -54,20 +57,32 @@ async def run_sre_agent(
             "react_baseline" runs the single ReAct agent;
             "planner_no_grounding" runs the multi-agent graph without planner DataGraph injection;
             "agentic_triage" runs the multi-agent graph with a ReAct agent instead of the heuristic triage checks;
-            "no_planner" runs the multi-agent graph with one RCA task per symptom instead of the planner LLM.
+            "no_planner" runs the multi-agent graph with one RCA task per symptom instead of the planner LLM;
+            "hypothesis" runs architecture Q: a triage-verifier on the detector's snapshot gives the hypotheses, the
+            workers return a verdict on each, and the supervisor may open new tasks once.
+        evidence: None or "none" runs without the anomaly detector; "orcrist" starts from its snapshot, the file named by
+            ANOMALY_SNAPSHOT: in the triage's data with "multi_agent", in the triage-verifier with "hypothesis".
 
     Returns:
         Tuple of (result dictionary, execution time in seconds)
 
     Raises:
-        ValueError: If architecture is not a supported mode.
+        ValueError: If architecture is not a supported mode, or evidence does not fit it or the environment.
     """
 
     selected_architecture = "multi_agent" if architecture is None else architecture
     if selected_architecture not in {
-        "multi_agent", "react_baseline", "planner_no_grounding", "agentic_triage", "no_planner"
+        "multi_agent", "react_baseline", "planner_no_grounding", "agentic_triage", "no_planner", "hypothesis"
     }:
         raise ValueError(f"Unsupported architecture: {selected_architecture!r}")
+
+    evidence = evidence or "none"
+    if evidence not in (("none", "orcrist") if selected_architecture == "multi_agent" else
+                        ("orcrist",) if selected_architecture == "hypothesis" else ("none",)):
+        raise ValueError(f"Unsupported evidence for {selected_architecture}: {evidence!r}")
+    # The tools are loaded at import, get_anomalies among them if the variable is set: an arm without the detector must not see it
+    if (evidence == "orcrist") != bool(os.environ.get("ANOMALY_SNAPSHOT")):
+        raise ValueError(f"evidence {evidence!r} with ANOMALY_SNAPSHOT={os.environ.get('ANOMALY_SNAPSHOT')!r}: run each arm in its own process")
 
     if not prompts_config:
         prompts_config = {}
@@ -89,6 +104,9 @@ async def run_sre_agent(
         final_report={},
         prompts_config=prompts_config
     )
+    if evidence == "orcrist":
+        initial_state["evidence"] = evidence
+        initial_state["info_graph"] = read_snapshot()
 
     graph = parent_graph
     if selected_architecture == "react_baseline":
@@ -104,6 +122,7 @@ async def run_sre_agent(
     start_time = time.time()
 
     config = {
+        "run_id": uuid.uuid4(),
         "recursion_limit": 100,
         "metadata": {
             "app_name": app_name,
@@ -114,6 +133,7 @@ async def run_sre_agent(
             "agent_configuration": agent_configuration_name,
             "agent_id" : agent_id,
             "architecture": selected_architecture,
+            "evidence": evidence,
             "parallel_rca_tasks": os.environ.get("RCA_TASKS_PER_ITERATION","Unknown"),
             "max_tool_calls": os.environ.get("MAX_TOOL_CALLS","Unknown"),
             "triage_max_tool_calls": os.environ.get("TRIAGE_MAX_TOOL_CALLS","Unknown")
@@ -130,26 +150,24 @@ async def run_sre_agent(
         result.pop("messages", None)  # already exported as rca_analyses_list[0]["message_history"]
 
     result["architecture"] = selected_architecture
+    result["langsmith_run_id"] = str(config["run_id"])
     return result, execution_time
 
-def get_experiment_metrics(experiment_name: str, exec_time: float | int) -> dict:
+def get_experiment_metrics(experiment_name: str, exec_time: float | int, run_id: str) -> dict:
     """
     Get comprehensive metrics for a LangSmith experiment.
     
     Args:
-        experiment_name: Name of the experiment to retrieve
+        experiment_name: Name of the experiment, for the error message
+        run_id: Its LangSmith run. Not searched by name: LangSmith cuts names at 128 characters, so a longer one is never
+            found, and the cut drops the repetition number
     
     Returns:
         Dictionary with experiment ID, execution time, total tokens, and token breakdown by agent
     """
     langsmith_client = Client()
     
-    # Get the experiment run - search by session name first
-    runs = langsmith_client.list_runs(
-    project_name=os.environ.get("LANGSMITH_PROJECT"),
-    filter=f'eq(name, "{experiment_name}")',
-    limit=1
-    )
+    runs = langsmith_client.list_runs(project_name=os.environ.get("LANGSMITH_PROJECT"), id=[run_id], limit=1)
     
     run = next(iter(runs), None)
     
@@ -246,7 +264,7 @@ def export_json_results(
         rca_tasks.append(t.model_dump())
     export["rca_tasks"] = rca_tasks
 
-    export["stats"] = get_experiment_metrics(experiment_name, exec_time)
+    export["stats"] = get_experiment_metrics(experiment_name, exec_time, result["langsmith_run_id"])
 
     testbed = {}
     testbed["application_name"] = application_name,
@@ -324,7 +342,7 @@ async def main():
     
     # Save results
     date_str = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    safe_experiment_name = experiment_name.replace(" ", "-")
+    safe_experiment_name = experiment_name.replace(" ", "-").replace("/", "-")  # a fault type can name a path (/data/db)
     output_file = f"{date_str}_{safe_experiment_name}.json"
 
     enriched_result = export_json_results(

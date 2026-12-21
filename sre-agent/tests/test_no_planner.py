@@ -19,6 +19,7 @@ def submit_final_diagnosis(diagnosis: str, reasoning: str) -> str:
 
 fake_tools = ModuleType("tools")
 fake_tools.TOOLS, fake_tools.submit_final_diagnosis, fake_tools.get_mcp_tools = [], submit_final_diagnosis, None
+fake_tools.submit_verdict = submit_final_diagnosis
 sys.modules["tools"] = fake_tools
 
 planner = importlib.import_module("agents.planner_agent")  # not `import ... as`: the package re-exports the function

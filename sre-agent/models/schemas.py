@@ -66,15 +66,15 @@ class EvaluationResult(BaseModel):
     reasoning: str = Field(..., description="Very short reasoning for the score (1-2 sentences max)")
 
 class Hypothesis(BaseModel):
-    """A candidate root cause from the triage-verifier (architecture Q), confirmed or refuted by an RCA worker."""
+    """A candidate root cause from the triage-verifier or from the supervisor (architecture Q), investigated by an RCA worker."""
     service: str = Field(..., description="Exact name of the service, database or cache, as written in the snapshot")
     status: Literal["probable", "to_investigate", "added"] = Field(
         ..., description="probable: the facts point to it; to_investigate: plausible, not yet supported; "
                          "added: not suspected by the detector, but a fact in the snapshot points to it")
     claim: str = Field(..., description="What is wrong with it, in one sentence, citing the facts")
     alternative: str = Field(..., description="The rival explanation of the same facts")
-    discriminating_check: str = Field(..., description="The observation that would refute the claim")
-    suggested_tools: List[str] = Field(default_factory=list, description="Tools for the discriminating check")
+    suggested_tools: List[str] = Field(default_factory=list, description="Tools that may help its investigator")
+    investigate_now: bool = Field(..., description="Whether an investigator starts on it at once; otherwise it waits for the supervisor")
 
 
 class Discarded(BaseModel):
@@ -90,3 +90,11 @@ class TriageDecision(BaseModel):
     confidence: Literal["low", "medium", "high"] = Field(..., description="Confidence in the incident decision")
     hypotheses: List[Hypothesis] = Field(default_factory=list, description="Candidate root causes, most likely first; empty without a fault")
     discarded: List[Discarded] = Field(default_factory=list, description="Services considered and dropped")
+
+
+class HypothesisSupervisorDecision(SupervisorDecision):
+    """The supervisor's decision in architecture Q: the same as SupervisorDecision, plus new tasks."""
+    new_tasks: List[Hypothesis] = Field(
+        default_factory=list,
+        description="At most 2 new hypotheses to investigate: on a service no task covers, or again on one its investigator did not support although other evidence points to it. Provide them ONLY if the investigation is INCOMPLETE and no pending task would close the gap."
+    )

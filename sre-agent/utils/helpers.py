@@ -2,7 +2,9 @@
 from langchain_core.messages import AIMessage
 from collections import Counter
 from typing import Optional
+import json
 import logging
+import os
 
 
 logger = logging.getLogger(__name__)
@@ -40,46 +42,15 @@ def get_prev_steps_str(state) -> str:
 
 def count_tool_calls(messages) -> dict:
     """Count tool call occurrences by tool name from state messages.
-    
-    Args:
-        messages: List of messages from agent state
-        
-    Returns:
-        Dictionary mapping tool names to call counts
-    """
-    tool_calls = []
-    for msg in messages:
-        if isinstance(msg, AIMessage):
-            if hasattr(msg, 'additional_kwargs'):
-                if "tool_calls" in msg.additional_kwargs:
-                    for call in msg.additional_kwargs['tool_calls']:
-                        if "function" in call:
-                            if "name" in call["function"]:
-                                tool_calls.append(call["function"]["name"])
 
-    counts = Counter(tool_calls)
-    return dict(counts)
+    Read from AIMessage.tool_calls, which every API fills: the Responses API leaves additional_kwargs without them.
+    """
+    return dict(Counter(call["name"] for msg in messages if isinstance(msg, AIMessage) for call in msg.tool_calls))
 
 
 def count_non_submission_tool_calls(messages) -> int:
-    """Count tool calls excluding submit_final_diagnosis.
-    
-    Args:
-        messages: List of messages from agent state
-        
-    Returns:
-        Number of tool calls (excluding submission tool)
-    """
-    tool_call_count = 0
-    for msg in messages:
-        if isinstance(msg, AIMessage) and hasattr(msg, 'additional_kwargs'):
-            if "tool_calls" in msg.additional_kwargs:
-                for call in msg.additional_kwargs.get('tool_calls', []):
-                    if "function" in call:
-                        tool_name = call.get("function", {}).get("name", "")
-                        if tool_name != "submit_final_diagnosis":
-                            tool_call_count += 1
-    return tool_call_count
+    """Count the tool calls that use up the investigation budget: all but the submissions (submit_*)."""
+    return sum(n for name, n in count_tool_calls(messages).items() if not name.startswith("submit_"))
 
 
 def get_system_prompt(state: dict, agent_name: str, default_prompt: str, state_key: Optional[str] = "prompts_config") -> str:
@@ -106,3 +77,18 @@ def get_system_prompt(state: dict, agent_name: str, default_prompt: str, state_k
             logger.info(f"No custom system prompt found for {agent_name}; using default.")
     
     return system_prompt
+
+
+def read_snapshot() -> dict:
+    """The anomaly detector's snapshot (anomaly/detector.py in MCP-server), from the file named by ANOMALY_SNAPSHOT."""
+    with open(os.environ["ANOMALY_SNAPSHOT"]) as f:
+        return json.load(f)
+
+
+def service_card(snapshot: dict, service: str) -> str:
+    """The part of the snapshot's graph around a service: its facts, its neighbours', the calls between them."""
+    from anomaly import cards  # MCP-server is on sys.path via config; pandas loads only for the arms with the detector
+    graph = snapshot["graph"]
+    if not graph or service not in graph["nodes"]:
+        return f"{service} is not in the detector's graph: no alarm, no new error line and no failed request starts there."
+    return cards.render(cards.around(graph, service))

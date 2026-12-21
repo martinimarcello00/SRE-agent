@@ -73,6 +73,7 @@ The experiment runner uses the `architecture` field in an agent configuration:
 | `"planner_no_grounding"` | Multi-agent workflow without DataGraph injection into the planner. |
 | `"agentic_triage"` | Multi-agent workflow with a ReAct triage agent instead of the heuristic triage checks. |
 | `"no_planner"` | Multi-agent workflow with one RCA task per symptom instead of the planner LLM. |
+| `"hypothesis"` | Architecture Q: hypotheses from the anomaly detector's snapshot, a verdict on each (needs `"evidence": "orcrist"`). |
 
 For example, this is a fragment of an agent configuration:
 
@@ -125,6 +126,40 @@ the symptom type and evidence, no suggested tools), and every task starts in the
 no symptom is held back by its position and `RCA_TASKS_PER_ITERATION` is not used. Triage, RCA
 workers and supervisor are unchanged; the supervisor still reads the priority, which here is only
 the triage order.
+
+#### Architecture Q and the anomaly detector
+
+The `evidence` field says what the agents start from: omitted or `"none"`, nothing more than today; `"orcrist"`, the snapshot
+of the anomaly detector of [MCP-server](../MCP-server/README.md) (`anomaly.detector`), read from the file named by
+`ANOMALY_SNAPSHOT`. Only an arm with `"orcrist"` has the MCP tool `get_anomalies`.
+
+- [Hypothesis Orcrist P2 B7](./experiments_runner/agent-configurations/hypothesis-orcrist-p2-b7.json) (id `Q`). The
+  triage-verifier reads the snapshot, makes at most `TRIAGE_MAX_TOOL_CALLS` tool calls, says whether there is a fault and gives
+  the hypotheses. The planner makes no LLM call: a task per hypothesis, then the detector's first 3 suspects the triage left
+  out. The first round (`RCA_TASKS_PER_ITERATION` workers) is the detector's first suspect, then the triage's choices. Each
+  worker gets the part of the snapshot around its service, explains what is happening to it and returns the `evidence` it read,
+  a `verdict` and `points_to`: `supported` (the fault is there, its own network included), `refuted` (it is in `points_to`;
+  without a name it becomes `inconclusive`) or `inconclusive`. The workers of the next rounds also get the evidence read
+  before, without verdicts. The supervisor has the prompt of the other architectures, reads the snapshot, what changed since,
+  the triage's judgement and where the workers disagree (listed by code), and may open at most 2 new tasks, once, also on a
+  service already investigated. When there is a fault, the code chooses the service to name (`culprit`): the detector's first
+  suspect, unless no worker of its own supports it and another service is supported by its own worker. If the worker of the first
+  suspect discards it, the code opens one more task on it, instead of the supervisor's new ones, asked to suppose that the fault is there. The supervisor says whether there is a fault and explains that service. Prompts
+  to override in `prompts_config`: `triage_verifier`, `rca_agent`, `supervisor_agent`.
+- [F + Orcrist](./experiments_runner/agent-configurations/react-tool-free-planning-orcrist-p2-b7.json) (id `F-Orcrist`): the
+  multi-agent workflow of `F`, with the snapshot added to the data of its triage.
+
+The detector must start with the load, so these arms run from the dataset collector, under its continuous load:
+
+```bash
+poetry run python -m experiments_runner.collect_dataset --app hotel --out /path/outside/the/repo --rates 10,20,40,80,160 \
+  --clean 0 --dev-reps 0 --reps 3 --detector-python /path/to/the/detector/env/bin/python \
+  --arms experiments_runner/agent-configurations/{hypothesis-orcrist-p2-b7,react-baseline-b14}.json
+```
+
+At the detector's first new alarm after the settle (or 5 minutes after it without one) all the arms start together, each in its
+own process; their results are in the attempt's `arms/` folder, in the format of `automated_experiment.py`. For every arm the logs,
+traces and metric series start with the load (`DATA_START_US`): what the application did while it was being installed stays out.
 
 Direct launcher usage:
 

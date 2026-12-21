@@ -15,7 +15,7 @@ def fake_llm(prompt_value):
 
 
 fake_config = ModuleType("config")
-fake_config.GPT5_MINI = SimpleNamespace(with_structured_output=lambda _schema: fake_llm)
+fake_config.GPT5_MINI, fake_config.settings = SimpleNamespace(with_structured_output=lambda _schema: fake_llm), None
 fake_k8s, fake_datagraph = ModuleType("api.k8s_api"), ModuleType("api.datagraph")
 fake_k8s.K8sAPI, fake_datagraph.DataGraph = None, None
 sys.modules.update({"config": fake_config, "api": ModuleType("api"), "api.k8s_api": fake_k8s,

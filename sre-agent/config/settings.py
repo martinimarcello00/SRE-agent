@@ -62,9 +62,9 @@ class ChatOpenAIWithFallback(ChatOpenAI):
 # Chat Completions gpt-5.4-mini refuses function tools unless the effort is none
 MODEL = "gpt-5.4-mini"
 GPT5_MINI = ChatOpenAIWithFallback(model=MODEL, reasoning_effort="medium", verbosity="medium",
-                                   use_responses_api=True)
+                                   use_responses_api=True, timeout=180)
 
-GPT5_1 = ChatOpenAIWithFallback(model="gpt-5.1")
+GPT5_1 = ChatOpenAIWithFallback(model="gpt-5.1", timeout=180)
 
 _key_lock = threading.Lock()
 _exhausted_keys: set[int] = set()  # pairs that got insufficient_quota: out of credit, which does not reset at 00:00 UTC
@@ -101,7 +101,7 @@ def select_openai_key(exhausted_index: int | None = None) -> bool:
         # Swap the clients in place (agents hold references to these objects),
         # never leaving them None while parallel workers may be calling them.
         for llm in (GPT5_MINI, GPT5_1):
-            fresh = ChatOpenAI(model=llm.model_name, api_key=SecretStr(key))
+            fresh = ChatOpenAI(model=llm.model_name, api_key=SecretStr(key), timeout=llm.request_timeout)
             llm.root_client, llm.root_async_client = fresh.root_client, fresh.root_async_client
             llm.client, llm.async_client = fresh.client, fresh.async_client
             llm.openai_api_key = fresh.openai_api_key
@@ -112,7 +112,7 @@ def select_openai_key(exhausted_index: int | None = None) -> bool:
 # Investigation Budget
 MAX_TOOL_CALLS = int(os.environ.get("MAX_TOOL_CALLS", 8))
 
-# Triage budget (agentic_triage architecture only), defaults to the RCA budget
+# Triage budget (agentic_triage and hypothesis architectures only), defaults to the RCA budget
 TRIAGE_MAX_TOOL_CALLS = int(os.environ.get("TRIAGE_MAX_TOOL_CALLS", MAX_TOOL_CALLS))
 
 # RCA tasks per iteration
@@ -179,6 +179,8 @@ def get_mcp_config() -> dict:
         "NEO4J_USER",
         "NEO4J_PASSWORD",
         "TRACE_SERVICE_STARTING_POINT",
+        "ANOMALY_SNAPSHOT",
+        "DATA_START_US",
     ]
     
     for key in env_keys_to_pass:
@@ -226,5 +228,8 @@ CUSTOM_TOOLS_ALLOWED = [
     "get_traces", 
     "get_trace"
 ]
+# The anomaly detector's snapshot: only an arm started with one has the tool, the others keep their tools as they were
+if os.environ.get("ANOMALY_SNAPSHOT"):
+    CUSTOM_TOOLS_ALLOWED.append("get_anomalies")
 
 TOOLS_ALLOWED = K8S_TOOLS_ALLOWED + CUSTOM_TOOLS_ALLOWED

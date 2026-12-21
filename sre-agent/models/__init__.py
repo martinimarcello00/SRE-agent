@@ -7,7 +7,11 @@ from .schemas import (
     RCAAgentExplaination,
     FinalReport,
     SupervisorDecision,
-    EvaluationResult
+    EvaluationResult,
+    Hypothesis,
+    Discarded,
+    TriageDecision,
+    HypothesisSupervisorDecision
 )
 
 from .states import (
@@ -28,6 +32,10 @@ __all__ = [
     'FinalReport',
     'SupervisorDecision',
     'EvaluationResult',
+    'Hypothesis',
+    'Discarded',
+    'TriageDecision',
+    'HypothesisSupervisorDecision',
     # States
     'TriageAgentState',
     'PlannerAgentState',

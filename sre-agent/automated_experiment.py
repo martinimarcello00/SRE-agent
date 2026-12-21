@@ -76,6 +76,7 @@ async def run_experiment(
     results_group_dir: Optional[Path] = None,
     prompts_config: Optional[dict[str,str]] = None,
     architecture: Optional[str] = None,
+    evidence: Optional[str] = None,
     run_index: int = 0,
     total_runs: int = 1
 ) -> tuple[dict, Path]:
@@ -106,7 +107,8 @@ async def run_experiment(
         agent_configuration_name=agent_configuration_name,
         agent_id=agent_id,
         prompts_config=prompts_config,
-        architecture=architecture
+        architecture=architecture,
+        evidence=evidence
     )
 
     logger.info("Waiting 15 seconds to allow LangSmith to import final experiment data before saving results...")
@@ -114,7 +116,7 @@ async def run_experiment(
 
     # Save results
     date_str = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    safe_experiment_name = experiment_name.replace(" ", "-")
+    safe_experiment_name = experiment_name.replace(" ", "-").replace("/", "-")  # a fault type can name a path (/data/db)
     # Only add index prefix if there are multiple runs
     if total_runs > 1:
         output_file = f"{run_index}_{date_str}_{safe_experiment_name}.json"
@@ -174,6 +176,11 @@ def main():
     
     if not agents_configurations:
         logger.error("No agent configurations found. Exiting.")
+        return
+
+    with_detector = [agent.get("name") for agent in agents_configurations if agent.get("evidence", "none") != "none"]
+    if with_detector:
+        logger.error("%s need the anomaly detector, which this script does not start: use experiments_runner.collect_dataset --arms", with_detector)
         return
 
     # Calculate total runs accounting for multiple runs per configuration

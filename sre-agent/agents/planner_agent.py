@@ -17,10 +17,16 @@ if mcp_server_path not in sys.path:
 from api.k8s_api import K8sAPI
 from api.datagraph import DataGraph
 
-from models import PlannerAgentState, RCATask, RCATaskList, Symptom
+from models import Hypothesis, PlannerAgentState, RCATask, RCATaskList, Symptom
 from prompts import PLANNER_SYSTEM_PROMPT, PLANNER_HUMAN_PROMPT, PLANNER_NO_GROUNDING_SYSTEM_PROMPT
-from config import GPT5_MINI
+from config import GPT5_MINI, settings as config_settings
 from utils import get_system_prompt
+
+DETECTOR_TOP = 3  # hypothesis: the detector's first suspects always have a task, even when the triage names none of them
+# hypothesis: the question is about the service, not about the lead, which can be wrong on what the fault is and right on where (live, 19/12)
+HYPOTHESIS_GOAL = "Explain what is happening to {service}: is the fault in it, its own network included, or in another service? {lead}"
+OPPOSITE_GOAL = ("Explain what is happening to {service}: suppose that the fault is in it, its own network included. Which mechanism would leave what was "
+                 "read so far, and what else would it leave? Look for that. If no mechanism fits, do not support it.")
 
 
 def get_resource_dependencies(symptom: Symptom) -> dict:
@@ -97,6 +103,43 @@ def symptom_tasks(symptoms: list[Symptom]) -> list[RCATask]:
     ]
 
 
+def hypothesis_task(h: Hypothesis, priority: int) -> RCATask:
+    """The task on a hypothesis of the triage-verifier or of Q's supervisor."""
+    return RCATask(
+        priority=priority,
+        investigation_goal=HYPOTHESIS_GOAL.format(service=h.service, lead=f"Lead: {h.claim} Rival explanation: {h.alternative}"),
+        target_resource=h.service,
+        resource_type="service",
+        suggested_tools=h.suggested_tools,
+    )
+
+
+def opposite_task(service: str, priority: int) -> RCATask:
+    """Architecture Q: the detector's first suspect again, after its investigator discarded it, with the opposite question."""
+    return RCATask(priority=priority, investigation_goal=OPPOSITE_GOAL.format(service=service), target_resource=service, resource_type="service")
+
+
+def hypothesis_tasks(triage_decision: dict, ranking: list[dict]) -> dict:
+    """Architecture Q: no LLM planning. One task per hypothesis, in the triage's order, then the detector's first suspects
+    the triage left out. First round: the detector's first suspect, then the triage's choices, then the first tasks waiting,
+    so that no investigator stays idle."""
+    hypotheses = [Hypothesis(**h) for h in triage_decision["hypotheses"]]
+    tasks = [hypothesis_task(h, i) for i, h in enumerate(hypotheses, 1)]
+    named = {h.service for h in hypotheses}
+    for r in ranking[:DETECTOR_TOP]:
+        if r["service"] not in named:
+            tasks.append(RCATask(
+                priority=len(tasks) + 1,
+                investigation_goal=HYPOTHESIS_GOAL.format(service=r["service"], lead=f"The anomaly detector ranks it number {r['rank']} (degree {r['degree']}, "
+                                                          "in alarm above 1) and the triage gave no hypothesis on it."),
+                target_resource=r["service"],
+                resource_type="service",
+            ))
+    first = [t.priority for t in tasks if ranking and t.target_resource == ranking[0]["service"]][:1]
+    order = first + [i for i, h in enumerate(hypotheses, 1) if h.investigate_now] + [t.priority for t in tasks]
+    return {"rca_tasks": tasks, "tasks_to_be_executed": list(dict.fromkeys(order))[:config_settings.RCA_TASKS_PER_ITERATION]}
+
+
 def planner_agent(state: PlannerAgentState) -> dict:
     """Create RCA tasks, optionally without injected dependency grounding.
     
@@ -106,6 +149,9 @@ def planner_agent(state: PlannerAgentState) -> dict:
     Returns:
         Dictionary with list of RCA tasks
     """
+    if state.get("architecture") == "hypothesis":
+        return hypothesis_tasks(state["triage_decision"], state["info_graph"].get("ranking", []))
+
     symptoms = state["symptoms"]
     
     if not symptoms:

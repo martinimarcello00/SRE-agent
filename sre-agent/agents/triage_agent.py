@@ -19,10 +19,11 @@ from api.k8s_api import K8sAPI
 from api.prometheus_api import PrometheusAPI
 
 from models import TriageAgentState, SymptomList
-from prompts import TRIAGE_SYSTEM_PROMPT, TRIAGE_HUMAN_PROMPT
+from prompts import TRIAGE_SYSTEM_PROMPT, TRIAGE_HUMAN_PROMPT, TRIAGE_DETECTOR_SECTION
 from config import GPT5_MINI
 from utils import get_system_prompt
 from .agentic_triage_agent import agentic_triage_graph
+from .triage_verifier_agent import triage_verifier_graph
 
 
 def get_triage_data(state: TriageAgentState) -> dict:
@@ -118,10 +119,13 @@ def triage_agent(state: TriageAgentState) -> dict:
     # Determine which system prompt to use
     triage_system_prompt = get_system_prompt(state, "triage_agent", TRIAGE_SYSTEM_PROMPT) #type: ignore
 
+    # evidence "orcrist": the detector's snapshot joins the data of the heuristic checks
+    detector = state.get("evidence") == "orcrist"
+
     triage_prompt_template = ChatPromptTemplate.from_messages(
         [
             ("system", triage_system_prompt),
-            ("human", TRIAGE_HUMAN_PROMPT),
+            ("human", TRIAGE_HUMAN_PROMPT + (TRIAGE_DETECTOR_SECTION if detector else "")),
         ]
     )
 
@@ -136,7 +140,8 @@ def triage_agent(state: TriageAgentState) -> dict:
         "problematic_pods": problematic_pods_str,
         "problematic_metrics": problematic_metrics_str,
         "slow_traces": slow_traces_str,
-        "problematic_traces": problematic_traces_str
+        "problematic_traces": problematic_traces_str,
+        **({"snapshot": state["info_graph"]["text"]} if detector else {})
     })
 
     return {"symptoms": symptom_list.symptoms}  # type: ignore
@@ -154,16 +159,20 @@ def build_triage_graph():
     builder.add_node("gather-triage-data", get_triage_data)
     builder.add_node("triage-agent", triage_agent)
     builder.add_node("agentic-triage", agentic_triage_graph)
+    builder.add_node("triage-verifier", triage_verifier_graph)
 
-    # Add edges: the agentic_triage ablation replaces the heuristic checks with a ReAct agent
+    # Add edges: the agentic_triage ablation replaces the heuristic checks with a ReAct agent, architecture Q (hypothesis)
+    # with the triage-verifier on the detector's snapshot
+    first_node = {"agentic_triage": "agentic-triage", "hypothesis": "triage-verifier"}
     builder.add_conditional_edges(
         START,
-        lambda state: "agentic-triage" if state.get("architecture") == "agentic_triage" else "gather-triage-data",
-        ["agentic-triage", "gather-triage-data"],
+        lambda state: first_node.get(state.get("architecture"), "gather-triage-data"),
+        ["agentic-triage", "triage-verifier", "gather-triage-data"],
     )
     builder.add_edge("gather-triage-data", "triage-agent")
     builder.add_edge("triage-agent", END)
     builder.add_edge("agentic-triage", END)
+    builder.add_edge("triage-verifier", END)
 
     return builder.compile().with_config(run_name="Triage Agent")
 

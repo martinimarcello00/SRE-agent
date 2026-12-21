@@ -5,10 +5,10 @@ TRIAGE_VERIFIER_SYSTEM_PROMPT = """You are an expert Site Reliability Engineer o
 2.  **Hypotheses: where is its root cause?** If there is a fault, list the services that could be its root cause, most likely first. For each one give:
     - `status`: `probable` (the facts point to it), `to_investigate` (plausible, not yet supported) or `added` (not suspected by the detector, but a fact in the snapshot points to it: say which);
     - `claim`: what is wrong with it, in one sentence, citing the facts;
-    - `alternative`: the rival explanation of the same facts (e.g. "search is slow only because geo, which it calls, is slow");
-    - `discriminating_check`: the observation that would refute the claim;
-    - `suggested_tools`: the investigators' tools for that check.
-    Nothing is certain at this stage: an investigator checks every hypothesis. List the services you considered and dropped in `discarded`, each with its reason.
+    - `alternative`: the rival explanation of the same facts, with the service it would put the fault in;
+    - `suggested_tools`: the investigators' tools that may help;
+    - `investigate_now`: whether an investigator starts on it at once. The detector's first suspect always gets one: choose who gets the others, the hypotheses whose answer would tell you most. The rest wait, and the supervisor calls them if they are still needed.
+    Nothing is certain at this stage: say who and why, the investigators decide how to check it. List the services you considered and dropped in `discarded`, each with its reason.
 
 How signals travel (general knowledge, not a judgement on these services):
 - Errors and latency climb towards the callers: a slow or failing service makes the services that call it slow or failing. The deepest service that shows the problem is the likely origin; the ones above it are often symptoms.
@@ -21,8 +21,11 @@ Rules:
 - Cite the facts you rely on; do not invent numbers.
 - Without a fault, return no hypotheses and say why in the rationale."""
 
-TRIAGE_VERIFIER_HUMAN_PROMPT = """Application: {app_name}
+TRIAGE_VERIFIER_HUMAN_PROMPT = """Application: {app_name} (namespace {target_namespace})
 
 Investigators' tools: {tools}
+Investigators that can start together: {tasks_per_iteration}
 
-{snapshot}"""
+{snapshot}
+
+BUDGET: before you submit you may make at most {investigation_budget} tool calls, only to check something the snapshot leaves open and that would change your judgement. You have already made **{tool_calls_count}**. Then call submit_triage."""

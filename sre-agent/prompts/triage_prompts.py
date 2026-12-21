@@ -27,6 +27,14 @@ TRIAGE_HUMAN_PROMPT = """Please analyze the following triage data for the {app_n
 {problematic_traces}
 """
 
+# evidence "orcrist": the detector's snapshot, added to the data above
+TRIAGE_DETECTOR_SECTION = """
+### Anomaly Detector
+A model trained on healthy runs watches the application. This is its snapshot: the services it suspects, their neighbours, and the facts that traces and logs state explicitly. A suspicion is not a verdict.
+
+{snapshot}
+"""
+
 # Agentic triage ablation: same symptom rules, but the agent gathers the data itself with the MCP tools
 AGENTIC_TRIAGE_SYSTEM_PROMPT = """You are an expert Site Reliability Engineer. Your mission is to triage a Kubernetes application: there is no pre-collected monitoring data, you must gather it yourself with the available tools.
 

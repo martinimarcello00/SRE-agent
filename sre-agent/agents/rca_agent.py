@@ -4,19 +4,20 @@ from langgraph.prebuilt import tools_condition, ToolNode
 from langchain_core.messages import AIMessage, SystemMessage, HumanMessage
 
 from models import RcaAgentState, RCAAgentExplaination
-from prompts import RCA_SYSTEM_PROMPT, RCA_HUMAN_PROMPT, EXPLAIN_ANALYSIS_PROMPT
-from tools import TOOLS, submit_final_diagnosis
+from prompts import RCA_SYSTEM_PROMPT, RCA_HUMAN_PROMPT, EXPLAIN_ANALYSIS_PROMPT, HYPOTHESIS_RCA_SYSTEM_PROMPT, HYPOTHESIS_RCA_CARD
+from tools import TOOLS, submit_final_diagnosis, submit_verdict
 from utils import count_tool_calls, count_non_submission_tool_calls, get_system_prompt
 from config import GPT5_MINI, settings as config_settings
 
 
-# Combine MCP tools with submission tool
-tools_with_completion = TOOLS + [submit_final_diagnosis]
-
 async def rcaAgent(state: RcaAgentState) -> dict:
     """Run one RCA reasoning step; may produce tool calls or final submission."""
 
-    # Count tool calls (excluding submit_final_diagnosis)
+    # Architecture Q: the task is a hypothesis, the detector's graph around it is in the prompt, and the worker gives a verdict
+    card = state.get("rca_card")
+    submit_tool = submit_verdict if card else submit_final_diagnosis
+
+    # Count tool calls (excluding the submission)
     tool_call_count = count_non_submission_tool_calls(state["messages"])
     
     # Extract task details
@@ -31,7 +32,7 @@ async def rcaAgent(state: RcaAgentState) -> dict:
         budget_status = f"""
 ⚠️ **BUDGET EXCEEDED**: You have made {tool_call_count}/{max_tool_calls} tool calls.
 
-You MUST now call submit_final_diagnosis with your best conclusion based on the evidence gathered so far.
+You MUST now call {submit_tool.name} with your best conclusion based on the evidence gathered so far.
 Do NOT make any more tool calls. Submit your diagnosis immediately.
 """
     elif tool_call_count >= max_tool_calls - 2:
@@ -39,7 +40,8 @@ Do NOT make any more tool calls. Submit your diagnosis immediately.
 ⚠️ **BUDGET WARNING**: You have made {tool_call_count}/{max_tool_calls} tool calls. You should prepare to submit your diagnosis soon.
 """
 
-    rca_system_prompt = get_system_prompt(state, "rca_agent", RCA_SYSTEM_PROMPT, state_key="rca_prompts_config") #type: ignore
+    default_prompt = HYPOTHESIS_RCA_SYSTEM_PROMPT if card else RCA_SYSTEM_PROMPT
+    rca_system_prompt = get_system_prompt(state, "rca_agent", default_prompt, state_key="rca_prompts_config") #type: ignore
 
     system_message = SystemMessage(content=rca_system_prompt)
     human_message = HumanMessage(content=RCA_HUMAN_PROMPT.format(
@@ -52,9 +54,11 @@ Do NOT make any more tool calls. Submit your diagnosis immediately.
         investigation_budget=max_tool_calls,
         tool_calls_count=tool_call_count,
         budget_status=budget_status
-    ))
+    ) + (HYPOTHESIS_RCA_CARD.format(target_resource=task.target_resource, card=card) if card else ""))
 
-    llm_with_completion_tools = GPT5_MINI.bind_tools(tools_with_completion, parallel_tool_calls=True)
+    # Q's worker always answers with a tool: a plain text ends the graph without a verdict and its work is lost (live, 20/12).
+    # The other architectures stay as they were
+    llm_with_completion_tools = GPT5_MINI.bind_tools(TOOLS + [submit_tool], parallel_tool_calls=True, **({"tool_choice": "any"} if card else {}))
     return {"messages": [llm_with_completion_tools.invoke([system_message, human_message] + state["messages"])]}
 
 
@@ -125,7 +129,7 @@ def build_rca_graph():
 
     # Add nodes
     builder.add_node("rca-agent", rcaAgent)
-    builder.add_node("tools", ToolNode(tools_with_completion))
+    builder.add_node("tools", ToolNode(TOOLS + [submit_final_diagnosis, submit_verdict]))
     builder.add_node("explain-analysis", explain_analysis)
     builder.add_node("format-output", format_response)
 
