@@ -6,7 +6,8 @@ Run from sre-agent/ (settle, segments and rates come from the pilot):
 Each attempt is saved under <out>/<app>/<kind>/<scenario>__r<rep>/attempt-<n>/ and is complete when its meta.json exists.
 Nothing here interprets the data: the builder in the MCP repo (anomaly/build.py) reads these files.
 
-With --arms the agents work on the runs: Orcrist starts with the load and its first new alarm starts them (arms.py):
+With --arms the agents work on the runs: Orcrist starts with the load, its snapshot starts the arms that start from it and
+the others start at a fixed time after the injection (arms.py):
   ... --clean 0 --dev-reps 0 --reps 3 --arms A.json B.json --detector-python /path/to/the/detector/env/bin/python
 """
 import argparse
@@ -574,7 +575,7 @@ def parse_args(argv=None):
     p.add_argument("--max-attempts", type=int, default=3)
     p.add_argument("--only", help="keep only the runs whose id contains this text")
     p.add_argument("--arms", nargs="+", type=lambda v: Path(v).resolve(), metavar="JSON",
-                   help="agent configurations that investigate each fault, started together at the detector's first new alarm")
+                   help="agent configurations that investigate each fault: those with evidence orcrist start at the detector's snapshot, the others at a fixed time after the injection")
     p.add_argument("--detector-python", help="with --arms: the python with torch that runs anomaly.detector of MCP-server")
     p.add_argument("--dry-run", action="store_true", help="print the plan and the machine time, then exit")
     args = p.parse_args(argv)

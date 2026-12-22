@@ -1,8 +1,11 @@
-"""The agents on the runs of collect_dataset (--arms): Orcrist starts with the load, and at its snapshot all the arms start.
+"""The agents on the runs of collect_dataset (--arms): Orcrist starts with the load. An arm with evidence "orcrist" (Q) starts
+from its snapshot, at the first alarm or at the end of its wait; the others (F with the tool, M) start FIXED_START_S after the
+injection, whatever Orcrist does.
 
-Every arm is a process of its own: apply_config_overrides and the tools are global to a process, and only the arms with
-evidence "orcrist" may see the snapshot. What they need is left in the attempt's folder: snapshot.json (then updated with who
-entered or left alarm), detector.log, and for each arm its log and, in arms/, the same result file of automated_experiment.
+Every arm is a process of its own: apply_config_overrides and the tools are global to a process. Only the arms with evidence
+"orcrist" see the snapshot; those with "orcrist" or "tool" have get_anomalies, which reads the detector's last step. What they
+need is left in the attempt's folder: snapshot.json (then updated with who entered or left alarm), latest.json (each step's
+reading), detector.log, and for each arm its log and, in arms/, the same result file of automated_experiment.
 
     python -m experiments_runner.arms CONFIG.json SCENARIO.json OUT_DIR BATCH    (one arm; agents() starts it)
 """
@@ -24,6 +27,7 @@ logger = logging.getLogger(__name__)
 SRE_DIR = Path(__file__).resolve().parents[1]
 MCP_DIR = SRE_DIR.parent / "MCP-server"
 POLL_S = 1
+FIXED_START_S = 90  # on the dev runs the slowest alarm came 59 s after the injection and the snapshot 30 s after the alarm
 
 
 def load_start(kubectl, since):
@@ -77,28 +81,38 @@ def agents(run, attempt_dir, app, args, kubectl):
             if info["t_load"]:
                 running["detector"] = start(
                     [args.detector_python, "-m", "anomaly.detector", app, "--out", str(snapshot), "--load-start", str(info["t_load"]),
-                     "--settle", str(args.settle)], attempt_dir / "detector.log", cwd=MCP_DIR, env=os.environ | {"PYTHONPATH": str(MCP_DIR)})
+                     "--settle", str(args.settle), "--latest", str(attempt_dir / "latest.json")], attempt_dir / "detector.log", cwd=MCP_DIR, env=os.environ | {"PYTHONPATH": str(MCP_DIR)})
                 return
 
     def launch(meta):
-        until = meta["run_meta"]["t_injected"] + meta["observe_s"]
+        until, fixed = meta["run_meta"]["t_injected"] + meta["observe_s"], meta["run_meta"]["t_injected"] + FIXED_START_S
         meta["agents"] = info
-        while not snapshot.exists():
+        batch = f"{run['id'].replace('/', '_')}_{attempt_dir.name}"
+        waiting = {config: json.loads(config.read_text()).get("evidence", "none") for config in args.arms}
+        while waiting:
+            if "t_snapshot" not in info and snapshot.exists():
+                info["t_snapshot"] = snapshot.stat().st_mtime
+            for config, evidence in list(waiting.items()):
+                if not ("t_snapshot" in info if evidence == "orcrist" else time.time() >= fixed):
+                    continue
+                (attempt_dir / "arms").mkdir(exist_ok=True)
+                env = {k: v for k, v in os.environ.items() if k not in ("ANOMALY_SNAPSHOT", "ANOMALY_LATEST")}
+                env["DATA_START_US"] = str(int(info["t_load"] * 1e6))  # every arm: the tools show nothing of the app's installation
+                if evidence != "none":
+                    env["ANOMALY_LATEST"] = str(attempt_dir / "latest.json")
+                if evidence == "orcrist":
+                    env["ANOMALY_SNAPSHOT"] = str(snapshot)
+                running[config.stem] = start([sys.executable, "-m", "experiments_runner.arms", str(config), str(attempt_dir / "scenario.json"),
+                                              str(attempt_dir / "arms"), batch], attempt_dir / f"{config.stem}.log", cwd=SRE_DIR, env=env)
+                info.setdefault("t_start", {})[config.stem] = time.time()
+                info.setdefault("arms", {})
+                del waiting[config]
             detector = running.get("detector")
-            if time.time() > until or (detector and detector.poll() is not None and not snapshot.exists()):
+            if "orcrist" in waiting.values() and (time.time() > until or (detector and detector.poll() is not None and not snapshot.exists())):
                 meta["reason"] = "agents: the detector gave no snapshot (detector.log)"
                 return
-            time.sleep(POLL_S)
-        info.update(t_snapshot=snapshot.stat().st_mtime, t_start=time.time(), arms={})
-        (attempt_dir / "arms").mkdir(exist_ok=True)
-        batch = f"{run['id'].replace('/', '_')}_{attempt_dir.name}"
-        for config in args.arms:
-            env = {k: v for k, v in os.environ.items() if k != "ANOMALY_SNAPSHOT"}
-            env["DATA_START_US"] = str(int(info["t_load"] * 1e6))  # every arm: the tools show nothing of the app's installation
-            if json.loads(config.read_text()).get("evidence", "none") != "none":
-                env["ANOMALY_SNAPSHOT"] = str(snapshot)
-            running[config.stem] = start([sys.executable, "-m", "experiments_runner.arms", str(config), str(attempt_dir / "scenario.json"),
-                                          str(attempt_dir / "arms"), batch], attempt_dir / f"{config.stem}.log", cwd=SRE_DIR, env=env)
+            if waiting:
+                time.sleep(POLL_S)
         for config in args.arms:
             try:
                 info["arms"][config.stem] = running[config.stem].wait(max(0.0, until - time.time()))

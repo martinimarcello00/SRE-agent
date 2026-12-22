@@ -180,6 +180,7 @@ def get_mcp_config() -> dict:
         "NEO4J_PASSWORD",
         "TRACE_SERVICE_STARTING_POINT",
         "ANOMALY_SNAPSHOT",
+        "ANOMALY_LATEST",
         "DATA_START_US",
     ]
     
@@ -228,8 +229,8 @@ CUSTOM_TOOLS_ALLOWED = [
     "get_traces", 
     "get_trace"
 ]
-# The anomaly detector's snapshot: only an arm started with one has the tool, the others keep their tools as they were
-if os.environ.get("ANOMALY_SNAPSHOT"):
+# The anomaly detector's last reading: only an arm started with it has the tool, the others keep their tools as they were
+if os.environ.get("ANOMALY_LATEST"):
     CUSTOM_TOOLS_ALLOWED.append("get_anomalies")
 
 TOOLS_ALLOWED = K8S_TOOLS_ALLOWED + CUSTOM_TOOLS_ALLOWED

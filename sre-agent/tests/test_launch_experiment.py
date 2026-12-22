@@ -83,6 +83,14 @@ except ValueError:
 from config import settings  # noqa: E402
 assert "get_anomalies" not in settings.TOOLS_ALLOWED and "ANOMALY_SNAPSHOT" not in settings.MCP_CONFIG["cluster_api"]["env"]
 
+# a run LangSmith has not indexed yet is asked for again, then given up
+asked, slept = [], []
+launch_experiment.Client = lambda: type("C", (), {"list_runs": lambda self, **kw: asked.append(kw) or []})()
+launch_experiment.time.sleep, real_sleep = slept.append, launch_experiment.time.sleep
+assert "not found" in launch_experiment.get_experiment_metrics("e", 1.0, "id")["error"]
+assert len(asked) == 4 and slept == [10, 20, 30], (asked, slept)
+launch_experiment.time.sleep = real_sleep
+
 launch_experiment.get_experiment_metrics = lambda *_, **__: {}  # needs LangSmith
 exported = launch_experiment.export_json_results(
     result=result, experiment_name="test", exec_time=seconds, fault_name="f", application_name="x",

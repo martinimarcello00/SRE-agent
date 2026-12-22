@@ -32,6 +32,9 @@ from models import SreParentState
 from agents import react_baseline_graph
 from utils import read_snapshot
 
+logger = logging.getLogger(__name__)
+NO_ALARM = "No fault: Orcrist raised no alarm in its wait after the injection, so no investigation started."
+
 async def run_sre_agent(
     app_name: str,
     fault_name: str,
@@ -61,7 +64,9 @@ async def run_sre_agent(
             "hypothesis" runs architecture Q: a triage-verifier on the detector's snapshot gives the hypotheses, the
             workers return a verdict on each, and the supervisor may open new tasks once.
         evidence: None or "none" runs without the anomaly detector; "orcrist" starts from its snapshot, the file named by
-            ANOMALY_SNAPSHOT: in the triage's data with "multi_agent", in the triage-verifier with "hypothesis".
+            ANOMALY_SNAPSHOT: in the triage's data with "multi_agent", in the triage-verifier with "hypothesis". "tool" (multi_agent
+            only) starts as "none" and has get_anomalies, the detector's last reading (ANOMALY_LATEST), as every arm with the detector.
+            With "hypothesis" a snapshot without alarm ends the run there: no fault, no LLM called (NO_ALARM).
 
     Returns:
         Tuple of (result dictionary, execution time in seconds)
@@ -77,12 +82,13 @@ async def run_sre_agent(
         raise ValueError(f"Unsupported architecture: {selected_architecture!r}")
 
     evidence = evidence or "none"
-    if evidence not in (("none", "orcrist") if selected_architecture == "multi_agent" else
+    if evidence not in (("none", "orcrist", "tool") if selected_architecture == "multi_agent" else
                         ("orcrist",) if selected_architecture == "hypothesis" else ("none",)):
         raise ValueError(f"Unsupported evidence for {selected_architecture}: {evidence!r}")
     # The tools are loaded at import, get_anomalies among them if the variable is set: an arm without the detector must not see it
-    if (evidence == "orcrist") != bool(os.environ.get("ANOMALY_SNAPSHOT")):
-        raise ValueError(f"evidence {evidence!r} with ANOMALY_SNAPSHOT={os.environ.get('ANOMALY_SNAPSHOT')!r}: run each arm in its own process")
+    if (evidence == "orcrist") != bool(os.environ.get("ANOMALY_SNAPSHOT")) or (evidence != "none") != bool(os.environ.get("ANOMALY_LATEST")):
+        raise ValueError(f"evidence {evidence!r} with ANOMALY_SNAPSHOT={os.environ.get('ANOMALY_SNAPSHOT')!r}, "
+                         f"ANOMALY_LATEST={os.environ.get('ANOMALY_LATEST')!r}: run each arm in its own process")
 
     if not prompts_config:
         prompts_config = {}
@@ -107,6 +113,11 @@ async def run_sre_agent(
     if evidence == "orcrist":
         initial_state["evidence"] = evidence
         initial_state["info_graph"] = read_snapshot()
+    if selected_architecture == "hypothesis" and not (initial_state["info_graph"].get("graph") or {}).get("alarm"):
+        logger.info("Orcrist raised no alarm: no fault, no investigation")
+        return {**initial_state, "final_report": {"root_cause": NO_ALARM, "affected_resources": [], "evidence_summary": NO_ALARM,
+                                                   "investigation_summary": NO_ALARM, "detection": False, "localization": None},
+                "architecture": selected_architecture, "langsmith_run_id": None}, 0.0
 
     graph = parent_graph
     if selected_architecture == "react_baseline":
@@ -153,6 +164,9 @@ async def run_sre_agent(
     result["langsmith_run_id"] = str(config["run_id"])
     return result, execution_time
 
+LANGSMITH_WAITS_S = (10, 20, 30)
+
+
 def get_experiment_metrics(experiment_name: str, exec_time: float | int, run_id: str) -> dict:
     """
     Get comprehensive metrics for a LangSmith experiment.
@@ -166,11 +180,13 @@ def get_experiment_metrics(experiment_name: str, exec_time: float | int, run_id:
         Dictionary with experiment ID, execution time, total tokens, and token breakdown by agent
     """
     langsmith_client = Client()
-    
-    runs = langsmith_client.list_runs(project_name=os.environ.get("LANGSMITH_PROJECT"), id=[run_id], limit=1)
-    
-    run = next(iter(runs), None)
-    
+
+    for wait in (*LANGSMITH_WAITS_S, None):  # a run that just ended may not be found yet (live, 22/12: 1 run in 15)
+        run = next(iter(langsmith_client.list_runs(project_name=os.environ.get("LANGSMITH_PROJECT"), id=[run_id], limit=1)), None)
+        if run or wait is None:
+            break
+        time.sleep(wait)
+
     if not run:
         return {"error": f"Experiment '{experiment_name}' not found"}
     
@@ -264,7 +280,8 @@ def export_json_results(
         rca_tasks.append(t.model_dump())
     export["rca_tasks"] = rca_tasks
 
-    export["stats"] = get_experiment_metrics(experiment_name, exec_time, result["langsmith_run_id"])
+    export["stats"] = get_experiment_metrics(experiment_name, exec_time, result["langsmith_run_id"]) if result["langsmith_run_id"] else {
+        "execution_time_seconds": exec_time, "total_tokens": 0, "total_cost": 0.0, "agent_stats": {}}  # no LLM called (NO_ALARM)
 
     testbed = {}
     testbed["application_name"] = application_name,

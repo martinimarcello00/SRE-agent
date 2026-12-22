@@ -15,7 +15,7 @@ from langchain_core.tools import tool
 
 folder = Path(tempfile.mkdtemp())
 os.environ.update(OPENAI_API_KEY="dummy", LANGSMITH_TRACING="false", LANGCHAIN_TRACING_V2="false", LANGSMITH_API_KEY="",
-                  ANOMALY_SNAPSHOT=str(folder / "snapshot.json"))
+                  ANOMALY_SNAPSHOT=str(folder / "snapshot.json"), ANOMALY_LATEST=str(folder / "latest.json"))
 
 
 @tool
@@ -33,7 +33,7 @@ fake_tools.submit_final_diagnosis, fake_tools.submit_verdict = submissions.submi
 
 from config import settings  # noqa: E402
 import launch_experiment  # noqa: E402
-from models import RCAAgentExplaination, HypothesisSupervisorDecision, SupervisorDecision, SymptomList, TriageDecision  # noqa: E402
+from models import RCAAgentExplaination, HypothesisSupervisorDecision, HypothesisSupervisorReport, SupervisorDecision, SymptomList, TriageDecision  # noqa: E402
 import prompts  # noqa: E402
 from utils import count_non_submission_tool_calls, count_tool_calls  # noqa: E402
 
@@ -43,7 +43,7 @@ agents = {n: importlib.import_module(f"agents.{n}_agent") for n in ("triage", "t
 node = lambda kind, rank, degree, why: {"kind": kind, "description": None, "why": [why], "rank": rank, "degree": degree, "in_alarm": degree > 1, "since": None,
                                         "rules": [], "features": [], "spans": None, "tags_errors": True, "logs": []}
 edge = lambda a, b: {"caller": a, "callee": b, "relation": "CALLS", "calls": None}
-ranking = [{"service": s, "rank": n, "degree": d} for n, (s, d) in enumerate([("search", 9.0), ("geo", 2.0), ("memcached-rate", .9), ("user", .1)], 1)]
+ranking = [{"service": s, "rank": n, "degree": d, "in_alarm": d > 1} for n, (s, d) in enumerate([("search", 9.0), ("geo", 2.0), ("memcached-rate", .9), ("user", .1)], 1)]
 graph = {"t_alarm": 60, "t_snap": 90, "t_normal": [0, 30], "alarm": True, "entry": None, "impact": None,
          "nodes": {"search": node("Service", 1, 9.0, "Orcrist #1"), "geo": node("Service", 2, 2.0, "Orcrist #2"), "rate": node("Service", 5, .05, "neighbour of search")},
          "edges": [edge("search", "geo"), edge("search", "rate")]}
@@ -93,7 +93,7 @@ explained = RCAAgentExplaination(steps=["s"], insights=["i"])
 settings.TRIAGE_MAX_TOOL_CALLS, settings.RCA_TASKS_PER_ITERATION, settings.MAX_TOOL_CALLS = 3, 2, 2
 
 # --- Q: 3 tool calls then the judgement; the triage chooses the first round; verdicts; new tasks once; report
-supervisor_turns, search_verdict = [], "inconclusive"
+supervisor_turns, search_verdict, points = [], "inconclusive", "geo and rate"
 
 
 def act(names, messages):
@@ -104,7 +104,7 @@ def act(names, messages):
                                      hypotheses=[hypothesis("rate", False), hypothesis("geo", True), hypothesis("search", False), hypothesis("user", True)])
     if "EXCEEDED" in messages[1].content:
         target = messages[1].content.split("named '")[1].split("'")[0]
-        return "submit_verdict", dict(evidence=[f"{target}: p95 {{9}} ms (get_traces)"], diagnosis="d", reasoning="r", verdict=search_verdict if target == "search" else "refuted", points_to="geo and rate")
+        return "submit_verdict", dict(evidence=[f"{target}: p95 {{9}} ms (get_traces)"], diagnosis="d", reasoning="r", verdict=search_verdict if target == "search" else "refuted", points_to=points)
     return "kubectl_get", {"resource": "pods"}
 
 
@@ -113,7 +113,7 @@ def decide(schema, messages):
         return explained
     supervisor_turns.append(schema)
     if len(supervisor_turns) == 1:
-        return schema(tasks_to_be_executed=[1], new_tasks=[hypothesis(s, False) for s in ("geo", "mongodb-geo", "frontend")])
+        return schema(tasks_to_be_executed=[4], new_tasks=[hypothesis(s, False) for s in ("geo", "mongodb-geo", "frontend")])
     return schema(final_report=report)
 
 
@@ -126,12 +126,12 @@ assert all(s[3] == {"tool_choice": "any", "parallel_tool_calls": False} for s in
 assert "SNAPSHOT TEXT {with braces}" in triage[0][2] and "start together: 2" in triage[0][2] and "already made **3**" in triage[3][2]
 assert result["triage_decision"]["incident"] and result["triage_analysis"]["tools_stats"] == {"kubectl_get": 3, "submit_triage": 1}
 tasks = {t.priority: t for t in result["rca_tasks"]}
-# the triage's order; memcached-rate, 3rd of the detector, was left out by the triage and waits; at most 2 new tasks
-assert [tasks[p].target_resource for p in sorted(tasks)] == ["rate", "geo", "search", "user", "memcached-rate", "geo", "mongodb-geo"]
-assert "search is slow. Rival explanation: a neighbour is." in tasks[3].investigation_goal and "number 3" in tasks[5].investigation_goal
+# the triage's order; memcached-rate, 3rd of the detector but out of alarm, gets no task; at most 2 new tasks
+assert [tasks[p].target_resource for p in sorted(tasks)] == ["rate", "geo", "search", "user", "geo", "mongodb-geo"]
+assert tasks[3].investigation_goal.endswith("Lead: search is slow.") and not [t for t in tasks.values() if "neighbour is" in t.investigation_goal]  # no alternative
 assert all(t.investigation_goal.startswith(f"Explain what is happening to {t.target_resource}: ") for t in tasks.values())  # the question is on the service
 done = {a["task"]["priority"]: a for a in result["rca_analyses_list"]}
-assert sorted(done) == [1, 2, 3, 6, 7], sorted(done)  # 1 and the new ones after the first round
+assert sorted(done) == [1, 2, 3, 4, 5, 6], sorted(done)  # 1 because both investigators point to rate, then 4 and the new ones
 assert all(a["verdict"] == ("inconclusive" if a["task"]["target_resource"] == "search" else "refuted") and a["points_to"] == "geo and rate" and a["tools_stats"] == {"kubectl_get": 2, "submit_verdict": 1} for a in done.values()), done[2]
 workers = with_tool("submit_verdict")
 assert all(s[0] == ["kubectl_get", "submit_verdict"] and s[1] == prompts.HYPOTHESIS_RCA_SYSTEM_PROMPT for s in workers)
@@ -139,39 +139,50 @@ assert all(s[3] == {"tool_choice": "any", "parallel_tool_calls": True} for s in 
 round1 = {s[2].split("named '")[1].split("'")[0] for s in workers if "earlier investigators" not in s[2]}
 assert round1 == {"search", "geo"}  # the detector's first suspect, though the triage did not ask for it, and one choice of the triage
 later = [s[2] for s in workers if "earlier investigators" in s[2]]  # the next round has the evidence of the first, not its verdicts
-assert len(later) == 9 and all("conclusions):\n- geo: p95 {9} ms (get_traces)\n- search: p95 {9} ms (get_traces)" in s and "refuted" not in s for s in later), later[0]
+assert len(later) == 12 and all("- geo: p95 {9} ms (get_traces)\n- search: p95 {9} ms (get_traces)" in s and "refuted" not in s for s in later), later[0]
+assert sum("conclusions):\n- rate: p95 {9} ms" in s for s in later) == 9  # after the round on rate, its evidence too
 card = next(s[2] for s in workers if "named 'search'" in s[2])
 assert "What the detector saw around search" in card and "\nsearch [service; Orcrist #1]" in card and "search -> geo" in card, card
 assert "mongodb-geo is not in the detector's graph" in next(s[2] for s in workers if "named 'mongodb-geo'" in s[2])
-first, second = [s for s in llm.seen if s[0] in (HypothesisSupervisorDecision, SupervisorDecision)]
-assert supervisor_turns == [HypothesisSupervisorDecision, SupervisorDecision]  # new tasks once: the second time it cannot
-assert first[1] == prompts.SUPERVISOR_SYSTEM_PROMPT + prompts.HYPOTHESIS_SUPERVISOR_CONTEXT + prompts.HYPOTHESIS_SUPERVISOR_NEW_TASKS
-assert second[1] == prompts.SUPERVISOR_SYSTEM_PROMPT + prompts.HYPOTHESIS_SUPERVISOR_CONTEXT
+first, second = [s for s in llm.seen if s[0] in (HypothesisSupervisorDecision, HypothesisSupervisorReport)]
+assert supervisor_turns == [HypothesisSupervisorDecision, HypothesisSupervisorReport]  # new tasks once: the second time it cannot
+assert first[1] == prompts.HYPOTHESIS_SUPERVISOR_SYSTEM_PROMPT + prompts.HYPOTHESIS_SUPERVISOR_NEW_TASKS and "SUPERVISOR_SYSTEM_PROMPT" not in first[1]
+assert second[1] == prompts.HYPOTHESIS_SUPERVISOR_SYSTEM_PROMPT and prompts.SUPERVISOR_SYSTEM_PROMPT[:60] not in second[1]  # Q's own, not F's
 for text in ("SNAPSHOT TEXT {with braces}", "SINCE rate entered alarm", "**Fault now**: yes (confidence high)", "- user: healthy", '"verdict": "refuted"', '"points_to": "geo and rate"',
-             "## Contradictions\n\n- geo: its own investigator refuted it, the ones of search point to it.\n"):
+             "## Contradictions\n\n- rate: its own investigator refuted it, the ones of geo, search point to it.\n- geo: its own investigator refuted it, the ones of rate, search point to it."):
     assert text in first[2], text
-assert first[2].endswith(prompts.HYPOTHESIS_SUPERVISOR_SERVICE.replace("{service}", "search"))
+assert "Supported by its investigator" not in first[2]  # nobody supported a service: none is put forward
 pending = first[2].split("# Pending RCA Tasks")[1]
-assert [f"Priority #{p}**" in pending for p in range(1, 6)] == [True, False, False, True, True], pending  # what was just done is not pending
-# nobody is supported: the detector's first suspect stays, though the report of the LLM names geo
-assert result["final_report"]["localization"] == ["search"] and result["architecture"] == "hypothesis" and result["evidence"] == "orcrist"
+assert [f"Priority #{p}**" in pending for p in range(1, 5)] == [False, False, False, True], pending  # what was just done is not pending
+# nobody is supported: the code names no service, the report keeps what the LLM wrote
+assert result["final_report"]["localization"] == ["geo"] and result["architecture"] == "hypothesis" and result["evidence"] == "orcrist"
 launch_experiment.get_experiment_metrics = lambda *_, **__: {}  # needs LangSmith
 exported = json.loads(json.dumps(launch_experiment.export_json_results(
     result=result, experiment_name="t", exec_time=1, fault_name="f", application_name="x", target_namespace="ns", trace_service_starting_point="frontend")))
-assert exported["info_graph"]["text"] and exported["triage_decision"]["hypotheses"][1]["investigate_now"] and len(exported["rca_tasks"]) == 7
+assert exported["info_graph"]["text"] and exported["triage_decision"]["hypotheses"][1]["investigate_now"] and len(exported["rca_tasks"]) == 6
 
-# --- the detector's first suspect is discarded: before any answer of the supervisor it is looked at again, with the opposite question
-supervisor_turns, search_verdict = [0], "refuted"
+# --- the detector's first suspect is discarded and they point to nobody new: before any answer of the supervisor it is looked at
+# again, with the opposite question; the supervisor keeps its own chance of new tasks
+supervisor_turns, search_verdict, points = [0], "refuted", "geo"
 llm = FakeLLM(act, decide)
 result = run(llm)
-assert supervisor_turns == [0, SupervisorDecision]  # asked once, and it cannot open other tasks
+assert supervisor_turns == [0, HypothesisSupervisorDecision]
 assert [a["task"]["target_resource"] for a in sorted(result["rca_analyses_list"], key=lambda a: a["task"]["priority"])] == ["geo", "search", "search"]
-assert len(result["rca_tasks"]) == 6 and "suppose that the fault is in it" in result["rca_tasks"][-1].investigation_goal and result["final_report"]["localization"] == ["search"]
+assert len(result["rca_tasks"]) == 5 and "suppose that the fault is in it" in result["rca_tasks"][-1].investigation_goal and result["final_report"]["localization"] == ["geo"]
+
+# --- they point to a service no task covers: a task on it goes first, and the opposite question does not come
+supervisor_turns, points = [0], "memcached-rate (not mongodb-geo, which the detector does not know)"
+result = run(FakeLLM(act, decide))
+new = result["rca_tasks"][-1]
+assert len(result["rca_tasks"]) == 5 and new.target_resource == "memcached-rate" and "suppose" not in new.investigation_goal
+assert new.investigation_goal.startswith("Explain what is happening to memcached-rate: ") and "point to it." in new.investigation_goal and {"search", "geo"} <= set(new.investigation_goal.split("of ")[-1].replace(",", "").split())
+assert sorted(a["task"]["target_resource"] for a in result["rca_analyses_list"]) == ["geo", "memcached-rate", "search"]
+supervisor_turns, search_verdict, points = [], "inconclusive", "geo and rate"
 
 # --- who to name, and when to look again
 rows = lambda *rows: [{"task": {"target_resource": s}, "verdict": v, "points_to": p} for s, v, p in rows]
 culprit, again = agents["supervisor"].culprit, lambda *r: agents["supervisor"].discarded_first(ranking, rows(*r))
-assert culprit(ranking, rows(("search", "refuted", "geo"), ("geo", "inconclusive", None))) == "search"
+assert culprit(ranking, rows(("search", "refuted", "geo"), ("geo", "inconclusive", None))) is None  # never a service without evidence
 assert culprit(ranking, rows(("search", "refuted", "geo"), ("geo", "supported", None))) == "geo"
 assert culprit(ranking, rows(("geo", "supported", None), ("search", "refuted", "geo"), ("search", "supported", None))) == "search"
 assert culprit(ranking, rows(("other", "supported", None))) == "other" and culprit([], []) is None
@@ -183,24 +194,33 @@ quiet = lambda names, messages: (("submit_triage", dict(rationale="noise", incid
                                  ("submit_verdict", dict(evidence=[], diagnosis="healthy", reasoning="r", verdict="refuted")))
 llm = FakeLLM(quiet, lambda schema, messages: explained if schema is RCAAgentExplaination else schema(final_report={**report, "detection": False, "localization": None}))
 result = run(llm)
-assert [t.target_resource for t in result["rca_tasks"]] == ["search", "geo", "memcached-rate"] and len(result["rca_analyses_list"]) == 2
+assert [t.target_resource for t in result["rca_tasks"]] == ["search", "geo"] and len(result["rca_analyses_list"]) == 2  # the ones in alarm
 assert all(a["verdict"] == "inconclusive" for a in result["rca_analyses_list"])  # nobody named as the origin: not refuted
 assert "## Contradictions" not in llm.seen[-1][2]
 assert "**Fault now**: no (confidence low)" in llm.seen[-1][2] and result["final_report"]["detection"] is False
 
-# the detector had no data: no graph, no ranking, and the supervisor still answers on what the triage said
-(folder / "snapshot.json").write_text(json.dumps({"app": "hotel", "graph": None, "text": "The detector has no data: refused"}))
-result = run(llm)
-assert result["rca_tasks"] == [] and "The detector has no data" in llm.seen[-1][2]
+# --- Orcrist raised no alarm in its wait, or had no data: Q stops there, no fault and no LLM called
+for empty in ({**snapshot, "graph": {**graph, "alarm": False}}, {"app": "hotel", "graph": None, "text": "The detector has no data: refused"}):
+    (folder / "snapshot.json").write_text(json.dumps(empty))
+    llm = FakeLLM()
+    result = run(llm)
+    fr = result["final_report"]
+    assert llm.seen == [] and (fr["detection"], fr["localization"], fr["root_cause"]) == (False, None, launch_experiment.NO_ALARM) and result["rca_tasks"] == []
+    exported = launch_experiment.export_json_results(result=result, experiment_name="t", exec_time=0, fault_name="f", application_name="x",
+                                                     target_namespace="ns", trace_service_starting_point="frontend")
+    assert exported["stats"]["total_tokens"] == 0 and exported["final_report"]["detection"] is False, exported["stats"]
 (folder / "snapshot.json").write_text(json.dumps(snapshot))
+llm = FakeLLM(quiet, lambda schema, messages: explained if schema is RCAAgentExplaination else schema(final_report={**report, "detection": False, "localization": None}))
 
 # the supervisor names a fault after that triage: it stands only if an investigator supported one
 llm = FakeLLM(quiet, lambda schema, messages: explained if schema is RCAAgentExplaination else schema(final_report=report))
 fr = run(llm)["final_report"]
 assert (fr["detection"], fr["localization"], fr["affected_resources"], fr["root_cause"]) == (False, None, [], agents["supervisor"].NO_FAULT), fr
 found = lambda names, messages: ("submit_verdict", {**quiet(names, messages)[1], "verdict": "supported"}) if "submit_verdict" in names else quiet(names, messages)
-fr = run(FakeLLM(found, llm.decide))["final_report"]
-assert fr["detection"] and fr["localization"] == ["search"] and fr["root_cause"] == "rc", fr
+llm = FakeLLM(found, llm.decide)
+fr = run(llm)["final_report"]
+assert fr["detection"] and fr["localization"] == ["geo"] and fr["root_cause"] == "rc", fr  # what the LLM wrote: the code rewrites no name
+assert llm.seen[-1][2].endswith(prompts.HYPOTHESIS_SUPERVISOR_SERVICE.replace("{service}", "search"))  # both supported: the detector's order
 
 # --- where the workers disagree
 verdicts = lambda *rows: agents["supervisor"].contradictions([{"task": {"target_resource": s}, "verdict": v, "points_to": p} for s, v, p in rows])
@@ -208,6 +228,12 @@ assert verdicts(("a", "refuted", "b"), ("b", "supported", None), ("c", "inconclu
 assert verdicts(("a", "inconclusive", None), ("b", "refuted", "a")) == ["- a: its own investigator could not tell, the ones of b point to it."]
 assert verdicts(("a", "refuted", "b"), ("a", "supported", None)) == ["- a: one investigator refuted it, another one supported it."]
 assert verdicts(("a", "supported", None), ("b", "supported", None)) == ["- a, b: all supported, while one fault usually has one origin and the others suffer from it."]
+sup = agents["supervisor"]
+leads = sup.contradictions([{"task": {"target_resource": "a"}, "verdict": "refuted", "points_to": "c and b"}], ["a", "b", "c", "d"], ["d", "a"])
+assert leads == ["- b: nobody investigated it, the investigators of a point to it.", "- c: nobody investigated it, the investigators of a point to it.",
+                 "- d: entered alarm after the snapshot, nobody investigated it."], leads
+assert sup.entered({"changes": [{"service": "x", "t": 1, "in_alarm": True}, {"service": "y", "t": 2, "in_alarm": True}, {"service": "y", "t": 3, "in_alarm": False}]}) == ["x"]
+assert sup.entered(None) == [] and sup.known_services(ranking, graph) == ["search", "geo", "memcached-rate", "user", "rate"] and sup.known_services([], None) == []
 
 # --- F + Orcrist: the snapshot joins the triage's data; from there on F, its supervisor and its submission included
 api = agents["triage"]
@@ -233,8 +259,12 @@ def f_run(**kw):
 result, with_detector = f_run()
 assert "### Anomaly Detector" in with_detector[0][2] and with_detector[0][2].rstrip().endswith("SNAPSHOT TEXT {with braces}")
 assert result["evidence"] == "orcrist" and result["final_report"]["localization"] == ["geo"]
-del os.environ["ANOMALY_SNAPSHOT"]  # F alone, as an existing configuration runs it
+del os.environ["ANOMALY_SNAPSHOT"]  # F with the tool: as F, nothing of the detector in its prompts
+result, with_tool = f_run(evidence="tool")
+assert "evidence" not in result and "info_graph" not in result  # the detector only through the tool
+del os.environ["ANOMALY_LATEST"]  # F alone, as an existing configuration runs it
 result, without = f_run(evidence=None)
+assert [s[:3] for s in with_tool] == [s[:3] for s in without]
 assert "evidence" not in result and "info_graph" not in result and "triage_decision" not in result
 assert without[0][2] == with_detector[0][2].split("\n### Anomaly Detector")[0] and [s[:3] for s in without[1:]] == [s[:3] for s in with_detector[1:]]
 assert [s[0] for s in without] == [SymptomList, agents["planner"].RCATaskList, ["kubectl_get", "submit_final_diagnosis"], SupervisorDecision]
@@ -242,11 +272,14 @@ assert "All planned RCA tasks have been completed." in without[-1][2]  # its onl
 assert without[-1][1] == prompts.SUPERVISOR_SYSTEM_PROMPT and without[2][1] == prompts.RCA_SYSTEM_PROMPT and without[2][3] == {"parallel_tool_calls": True}
 
 # --- what cannot run fails before any agent starts
-for bad, env in (({"evidence": "orcrist"}, False), ({"architecture": "hypothesis"}, False), ({"architecture": None}, True), ({"evidence": "rules"}, False),
-                 ({"architecture": "hypothesis", "evidence": "none"}, False), ({"architecture": "react_baseline", "evidence": "orcrist"}, True)):
-    os.environ.pop("ANOMALY_SNAPSHOT", None)
-    if env:
-        os.environ["ANOMALY_SNAPSHOT"] = str(folder / "snapshot.json")
+for bad, env in (({"evidence": "orcrist"}, ()), ({"architecture": "hypothesis"}, ()), ({"architecture": None}, ("ANOMALY_SNAPSHOT",)), ({"evidence": "rules"}, ()),
+                 ({"architecture": "hypothesis", "evidence": "none"}, ()), ({"architecture": "react_baseline", "evidence": "orcrist"}, ("ANOMALY_SNAPSHOT", "ANOMALY_LATEST")),
+                 ({"evidence": "tool"}, ()), ({"evidence": "tool"}, ("ANOMALY_SNAPSHOT", "ANOMALY_LATEST")), ({"evidence": "orcrist"}, ("ANOMALY_SNAPSHOT",)),
+                 ({"architecture": "hypothesis", "evidence": "tool"}, ("ANOMALY_LATEST",)), ({"architecture": None}, ("ANOMALY_LATEST",))):
+    for key in ("ANOMALY_SNAPSHOT", "ANOMALY_LATEST"):
+        os.environ.pop(key, None)
+    for key in env:
+        os.environ[key] = str(folder / "snapshot.json")
     try:
         run(FakeLLM(), **{"architecture": None, "evidence": None, **bad})
         raise AssertionError(f"accepted {bad}")
@@ -258,11 +291,11 @@ configs = {p.name: json.loads(p.read_text()) for p in Path("experiments_runner/a
 assert {n for n, c in configs.items() if "evidence" in c} == {"hypothesis-orcrist-p2-b7.json", "react-tool-free-planning-orcrist-p2-b7.json"}
 assert len({c["id"] for c in configs.values()}) == len(configs)
 f, q, fo = (configs[n] for n in ("react-tool-free-planning-p2-b7.json", "hypothesis-orcrist-p2-b7.json", "react-tool-free-planning-orcrist-p2-b7.json"))
-assert all(f[k] == q[k] == fo[k] for k in ("MAX_TOOL_CALLS", "RCA_TASKS_PER_ITERATION")) and fo["prompts_config"] == f["prompts_config"]
-assert f["prompts_config"]["supervisor_agent"].strip() == prompts.SUPERVISOR_SYSTEM_PROMPT.strip()  # Q's supervisor has F's prompt
+assert all(f[k] == q[k] == fo[k] for k in ("MAX_TOOL_CALLS", "RCA_TASKS_PER_ITERATION")) and fo["prompts_config"] == f["prompts_config"] and fo["evidence"] == "tool"
+assert f["prompts_config"]["supervisor_agent"].strip() == prompts.SUPERVISOR_SYSTEM_PROMPT.strip()  # F's configuration repeats the default
 
 # --- an arm with the snapshot has the detector's tool and gives the MCP server its file (test_launch_experiment: the others do not)
-assert "get_anomalies" in settings.TOOLS_ALLOWED and settings.MCP_CONFIG["cluster_api"]["env"]["ANOMALY_SNAPSHOT"] == str(folder / "snapshot.json")
+assert "get_anomalies" in settings.TOOLS_ALLOWED and settings.MCP_CONFIG["cluster_api"]["env"]["ANOMALY_LATEST"] == str(folder / "latest.json")
 
 # --- the tool-call budget counts with both APIs of OpenAI: Chat Completions also fills additional_kwargs
 calls = [{"name": n, "args": {}, "id": str(i)} for i, n in enumerate(["kubectl_get", "kubectl_get", "submit_verdict"])]

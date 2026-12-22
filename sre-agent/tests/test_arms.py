@@ -21,7 +21,7 @@ assert arms.load_start(lambda a: job(NOW), NOW - 60) == int(NOW)
 
 folder = Path(tempfile.mkdtemp())
 configs = []
-for name, evidence in (("q", {"evidence": "orcrist"}), ("m", {}), ("slow", {"evidence": "none"})):
+for name, evidence in (("q", {"evidence": "orcrist"}), ("m", {}), ("slow", {"evidence": "none"}), ("f", {"evidence": "tool"})):
     configs.append(folder / f"{name}.json")
     configs[-1].write_text(json.dumps({"id": name, **evidence}))
 fake = folder / "python"  # the detector: its command is <python> -m anomaly.detector APP --out FILE --load-start T --settle S
@@ -35,16 +35,16 @@ def start(command, log, **kw):
     """The arms' processes become scripts: they note what they see and end as their name says."""
     if "experiments_runner.arms" in command:
         name = Path(command[3]).stem
-        command = ["sh", "-c", f'echo "seen=$ANOMALY_SNAPSHOT from=$DATA_START_US"; {SCRIPT.get(name, "exit 0")}']
+        command = ["sh", "-c", f'echo "seen=$ANOMALY_SNAPSHOT latest=$ANOMALY_LATEST from=$DATA_START_US"; {SCRIPT.get(name, "exit 0")}']
     process = real_start(command, log, **kw)
     started.append(process)
     return process
 
 
-arms.start, arms.POLL_S = start, 0.1
+arms.start, arms.POLL_S, arms.FIXED_START_S = start, 0.1, 1.5
 
 
-def attempt(observe_s=60, chosen=configs[:2]):
+def attempt(observe_s=60, chosen=(configs[0], configs[1], configs[3])):
     """One run around agents(): the cluster comes up after a while, then the gate passes and the arms work."""
     started.clear()
     attempt_dir = Path(tempfile.mkdtemp()) / "attempt-1"
@@ -59,6 +59,7 @@ def attempt(observe_s=60, chosen=configs[:2]):
 
     run = {"id": "dev/x__r1", "scenario": {"target_namespace": "ns", "port_forward_command": "sleep 60"}}
     meta = {"run_meta": {"t_injected": time.time()}, "observe_s": observe_s, "reason": None}
+    attempt.t_injected = meta["run_meta"]["t_injected"]
     with arms.agents(run, attempt_dir, "hotel", NS(arms=chosen, settle=300, detector_python=str(fake)), kubectl) as launch:
         launch(meta)
         alive = [p.poll() is None for p in started]
@@ -67,15 +68,17 @@ def attempt(observe_s=60, chosen=configs[:2]):
 
 
 SCRIPT = {}
-os.environ["ANOMALY_SNAPSHOT"] = "left over"  # an arm without the detector must not see one, wherever it comes from
+os.environ.update(ANOMALY_SNAPSHOT="left over", ANOMALY_LATEST="left over")  # an arm without the detector must not see one, wherever it comes from
 meta, out, alive = attempt()
-assert meta["reason"] is None and meta["agents"]["arms"] == {"q": 0, "m": 0}, meta
-assert meta["agents"]["t_load"] <= meta["agents"]["t_snapshot"] <= meta["agents"]["t_start"]
-assert alive == [True, True, False, False]  # port-forward and detector live as long as the run, after the arms too
+assert meta["reason"] is None and meta["agents"]["arms"] == {"q": 0, "m": 0, "f": 0}, meta
+began = meta["agents"]["t_start"]  # Q at the snapshot; F with the tool and M at the fixed time after the injection, whatever Orcrist does
+assert meta["agents"]["t_load"] <= meta["agents"]["t_snapshot"] <= began["q"] < attempt.t_injected + 1.5 <= min(began["m"], began["f"]), meta
+assert alive == [True, True, False, False, False]  # port-forward and detector live as long as the run, after the arms too
 detector = (out / "detector.args").read_text().split()
-assert detector[:5] == ["-m", "anomaly.detector", "hotel", "--out", str(out / "snapshot.json")] and detector[7:] == ["--settle", "300"], detector
+assert detector[:5] == ["-m", "anomaly.detector", "hotel", "--out", str(out / "snapshot.json")] and detector[7:] == ["--settle", "300", "--latest", str(out / "latest.json")], detector
 since = int(meta["agents"]["t_load"] * 1e6)  # every arm's tools start from the load
-assert (out / "q.log").read_text() == f"seen={out / 'snapshot.json'} from={since}\n" and (out / "m.log").read_text() == f"seen= from={since}\n"
+assert (out / "q.log").read_text() == f"seen={out / 'snapshot.json'} latest={out / 'latest.json'} from={since}\n", (out / "q.log").read_text()
+assert (out / "f.log").read_text() == f"seen= latest={out / 'latest.json'} from={since}\n" and (out / "m.log").read_text() == f"seen= latest= from={since}\n"
 
 # an arm that crashes makes the run invalid; one still working when the observation ends is stopped, and that is its result
 SCRIPT = {"q": "exit 3"}
@@ -83,13 +86,15 @@ assert attempt()[0]["reason"] == "agents: q crashed (see their logs)"
 SCRIPT = {"slow": "sleep 60"}
 began = time.time()
 meta, *_ = attempt(observe_s=10, chosen=configs)
-assert meta["reason"] is None and meta["agents"]["arms"] == {"q": 0, "m": 0, "slow": "stopped at the end of the observation"}, meta
+assert meta["reason"] is None and meta["agents"]["arms"] == {"q": 0, "m": 0, "slow": "stopped at the end of the observation", "f": 0}, meta
 assert 9 < time.time() - began < 40  # stopped then, not after its 60 s
 
-# the detector dies without a snapshot: said at once, no arm starts
+# the detector dies without a snapshot: said at once, before the fixed time no arm starts
 os.environ["NO_SNAPSHOT"] = "1"
 meta, *_ = attempt()
 assert "gave no snapshot" in meta["reason"] and "arms" not in meta["agents"] and len(started) == 2
+meta, *_ = attempt(chosen=configs[1:2])  # without an arm that needs it, the snapshot is not waited for
+assert meta["reason"] is None and meta["agents"]["arms"] == {"m": 0}, meta
 del os.environ["NO_SNAPSHOT"]
 
 # a run waits for the quota
