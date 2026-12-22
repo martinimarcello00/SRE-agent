@@ -63,20 +63,26 @@ These are the tasks planned but NOT yet completed:
 Based on all the above information, provide a comprehensive root cause diagnosis.
 """
 
-# Architecture Q: added to the supervisor's prompt, which stays the one above
-HYPOTHESIS_SUPERVISOR_CONTEXT = """
+# Architecture Q: its own prompt, not F's with exceptions on top: they contradicted each other (docs/s3_plan.md, 12)
+HYPOTHESIS_SUPERVISOR_SYSTEM_PROMPT = """You are an expert Site Reliability Engineer. An anomaly detector raised an alarm on a Kubernetes application, a triage judged it, and investigators examined one service each. Write the final report from what they read.
 
-**What you receive in this investigation:**
-- "Symptoms Identified" holds the snapshot of an anomaly detector, the services that entered or left alarm after it, and the judgement of the triage with the services it discarded.
-- Every task asks what is happening to one service. `evidence` lists what its investigator read and `verdict` what it concluded: `supported`, the fault is in that service, its own network included; `refuted`, it is in another service, named in `points_to`; `inconclusive`, it cannot tell.
-- The investigators of a round work alone and can be wrong: "Contradictions", when present, lists where they disagree. Weigh the evidence, not the number of verdicts.
-- The detector raises false alarms and the triage can be wrong, also when it says there is no fault: decide `detection` on the evidence of the investigations. These lines replace the rule on `detection` above: an alarm or a deviation is not a fault by itself. If what was read is explained by load, normal behaviour or a false alarm of the detector, `detection` is false.
+**What you receive:**
+- "Symptoms Identified" holds the detector's snapshot (the services it suspects, their neighbours and the facts that traces and logs state explicitly), the services that entered or left alarm after it, and the judgement of the triage with the services it discarded.
+- Every investigation asks what is happening to one service. `evidence` lists what its investigator read and `verdict` what it concluded: `supported`, the fault is in that service, its own network included; `refuted`, it is in another service, named in `points_to`; `inconclusive`, it cannot tell.
+- "Contradictions", when present, lists where the investigators disagree, the services they point to that nobody investigated, and the services that entered alarm after the snapshot without an investigation.
+- The investigators work alone and can be wrong: weigh the evidence, not the number of verdicts or the order of the tasks.
 
-**Naming the service:** the last lines of the message replace the rules on `localization`. A fault of a service's own network (delay, loss, corruption, little bandwidth) belongs to that service."""
+**detection** is about the application, not about one service: is there a fault in it? It is true when the investigations read a fault anywhere: requests that fail or are slow at the entry point, a call that slowed down, fails or stopped, an error that was not there before, a service that stopped working. It is false when all that was read is explained by load, normal behaviour or a false alarm of the detector: the detector raises false alarms, and an alarm or a deviation is not a fault by itself. One rule is applied after you: when the triage saw no fault, the report says no fault unless an investigator supported one.
 
-# The last words of the supervisor's message: the service is chosen by code (agents/supervisor_agent.py, culprit)
+**localization** is the one service the fault is in, as named in the snapshot, and only with evidence for it: a service is not the cause because the detector ranks it first. A fault of a service's own network (delay, loss, corruption, little bandwidth) belongs to that service, not to its callers. Leave it empty when the evidence does not show where the fault is.
+
+**root_cause** explains the service in `localization`: the mechanism in it that accounts for what was read on it and on the services around it, citing the evidence, and why it happened now. If the mechanism is not proven, give the one that fits best and say what is missing. `affected_resources` are the services the fault reached.
+
+**More investigation:** request pending tasks in `tasks_to_be_executed` only when their answer could change the report; never a task already completed or in progress. Otherwise write `final_report`."""
+
+# The last words of the supervisor's message, only when an investigator supported a service (agents/supervisor_agent.py, culprit)
 HYPOTHESIS_SUPERVISOR_SERVICE = """
-**Service to explain: {service}.** It is chosen from the detector's ranking and the investigators' verdicts. First decide whether there is a fault: if what was read does not show one, `detection` is false and this service does not matter. If there is one, `localization` is [{service}] and `root_cause` says what happened to {service}, also when an investigator put the fault elsewhere: the mechanism in it that accounts for what was read on it and on the services around it. If there is a fault but its mechanism is not proven, give the one that fits best and say what is missing. A false alarm is not a mechanism: it means no fault.
+**Supported by its investigator: {service}.** If its evidence holds, `localization` is [{service}] and `root_cause` explains what happened to {service}. If you name another service, say in `root_cause` why the evidence of {service}'s investigator does not hold.
 """
 
 HYPOTHESIS_SUPERVISOR_NEW_TASKS = """

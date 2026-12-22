@@ -22,7 +22,7 @@ from prompts import PLANNER_SYSTEM_PROMPT, PLANNER_HUMAN_PROMPT, PLANNER_NO_GROU
 from config import GPT5_MINI, settings as config_settings
 from utils import get_system_prompt
 
-DETECTOR_TOP = 3  # hypothesis: the detector's first suspects always have a task, even when the triage names none of them
+DETECTOR_TOP = 3  # hypothesis: the detector's first suspects in alarm always have a task, even when the triage names none of them
 # hypothesis: the question is about the service, not about the lead, which can be wrong on what the fault is and right on where (live, 19/12)
 HYPOTHESIS_GOAL = "Explain what is happening to {service}: is the fault in it, its own network included, or in another service? {lead}"
 OPPOSITE_GOAL = ("Explain what is happening to {service}: suppose that the fault is in it, its own network included. Which mechanism would leave what was "
@@ -107,11 +107,17 @@ def hypothesis_task(h: Hypothesis, priority: int) -> RCATask:
     """The task on a hypothesis of the triage-verifier or of Q's supervisor."""
     return RCATask(
         priority=priority,
-        investigation_goal=HYPOTHESIS_GOAL.format(service=h.service, lead=f"Lead: {h.claim} Rival explanation: {h.alternative}"),
+        investigation_goal=HYPOTHESIS_GOAL.format(service=h.service, lead=f"Lead: {h.claim}"),  # without the triage's alternative, which the worker took as its conclusion (docs/s3_plan.md, 12)
         target_resource=h.service,
         resource_type="service",
         suggested_tools=h.suggested_tools,
     )
+
+
+def pointed_task(service: str, by: list[str], priority: int) -> RCATask:
+    """Architecture Q: a service the investigators of `by` point to and nobody investigated."""
+    return RCATask(priority=priority, investigation_goal=HYPOTHESIS_GOAL.format(service=service, lead=f"Lead: the investigators of {', '.join(by)} point to it."),
+                   target_resource=service, resource_type="service")
 
 
 def opposite_task(service: str, priority: int) -> RCATask:
@@ -127,11 +133,11 @@ def hypothesis_tasks(triage_decision: dict, ranking: list[dict]) -> dict:
     tasks = [hypothesis_task(h, i) for i, h in enumerate(hypotheses, 1)]
     named = {h.service for h in hypotheses}
     for r in ranking[:DETECTOR_TOP]:
-        if r["service"] not in named:
+        if r["service"] not in named and r.get("in_alarm"):  # a service out of alarm is not a suspect of the detector
             tasks.append(RCATask(
                 priority=len(tasks) + 1,
                 investigation_goal=HYPOTHESIS_GOAL.format(service=r["service"], lead=f"The anomaly detector ranks it number {r['rank']} (degree {r['degree']}, "
-                                                          "in alarm above 1) and the triage gave no hypothesis on it."),
+                                                          "in alarm: above 1) and the triage gave no hypothesis on it."),
                 target_resource=r["service"],
                 resource_type="service",
             ))

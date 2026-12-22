@@ -92,8 +92,22 @@ class TriageDecision(BaseModel):
     discarded: List[Discarded] = Field(default_factory=list, description="Services considered and dropped")
 
 
-class HypothesisSupervisorDecision(SupervisorDecision):
-    """The supervisor's decision in architecture Q: the same as SupervisorDecision, plus new tasks."""
+class HypothesisFinalReport(FinalReport):
+    """The final report of architecture Q: the descriptions say what its supervisor's prompt says."""
+    detection: bool = Field(..., description="Whether the application has a fault; a deviation explained by load, normal behaviour or a false alarm of the detector is not one")
+    localization: Optional[List[str]] = Field(None, description="The one service the fault is in, with evidence for it; empty when the evidence does not show where")
+
+
+class HypothesisSupervisorReport(SupervisorDecision):
+    """The supervisor's decision in architecture Q when it can no longer open tasks."""
+    final_report: Optional[HypothesisFinalReport] = Field(
+        default=None,
+        description="The final root cause report. Provide this ONLY if the investigation is COMPLETE and the evidence is sufficient."
+    )
+
+
+class HypothesisSupervisorDecision(HypothesisSupervisorReport):
+    """The supervisor's decision in architecture Q: the same as HypothesisSupervisorReport, plus new tasks."""
     new_tasks: List[Hypothesis] = Field(
         default_factory=list,
         description="At most 2 new hypotheses to investigate: on a service no task covers, or again on one its investigator did not support although other evidence points to it. Provide them ONLY if the investigation is INCOMPLETE and no pending task would close the gap."

@@ -55,7 +55,7 @@ def submit_verdict(
         evidence: What you read, one observation per item: the service, the fact with its numbers, the tool. Facts only, no conclusions
         diagnosis: What is happening to the service (without fixing it); if the fault is there, the precise mechanism
         reasoning: Why the evidence fits this explanation better than the other one (keep it concise)
-        verdict: supported: the fault is in this service, its own network included; refuted: it is in another service, named in points_to; inconclusive: you cannot tell
+        verdict: supported: the fault is in this service, its own network included (for its network, the calls to it suffering while the caller's other calls do not is enough); refuted: it is in another service, named in points_to; inconclusive: you cannot tell
         points_to: Exact name of the other service the fault is in, with refuted
     """
     if verdict == "refuted" and not points_to:  # discarding a service takes naming who explains it better

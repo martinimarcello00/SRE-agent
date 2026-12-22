@@ -21,7 +21,7 @@ def hypothesis_state(state: SreParentState) -> dict:
     """What the supervisor of architecture Q reads besides F's keys; nothing for the other architectures."""
     if state.get("architecture") != "hypothesis":
         return {}
-    return {k: state[k] for k in ("architecture", "info_graph", "triage_decision", "new_tasks_used") if k in state}
+    return {k: state[k] for k in ("architecture", "info_graph", "triage_decision", "new_tasks_used", "auto_tasks_used") if k in state}
 
 def update_rca_task_status(state: SreParentState) -> dict:
     """Update the status of RCA tasks from 'pending' to 'in_progress' before sending to RCA agents.

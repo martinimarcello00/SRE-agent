@@ -3,11 +3,11 @@ import json
 import re
 from langgraph.graph import START, END, StateGraph
 from langchain_core.prompts import ChatPromptTemplate
-from models import SupervisorAgentState, SupervisorDecision, HypothesisSupervisorDecision, FinalReport
-from prompts import SUPERVISOR_SYSTEM_PROMPT, SUPERVISOR_HUMAN_PROMPT, HYPOTHESIS_SUPERVISOR_CONTEXT, HYPOTHESIS_SUPERVISOR_NEW_TASKS, HYPOTHESIS_SUPERVISOR_SERVICE
+from models import SupervisorAgentState, SupervisorDecision, HypothesisSupervisorDecision, HypothesisSupervisorReport, FinalReport
+from prompts import SUPERVISOR_SYSTEM_PROMPT, SUPERVISOR_HUMAN_PROMPT, HYPOTHESIS_SUPERVISOR_SYSTEM_PROMPT, HYPOTHESIS_SUPERVISOR_NEW_TASKS, HYPOTHESIS_SUPERVISOR_SERVICE
 from utils import get_system_prompt, read_snapshot
 from config import GPT5_MINI
-from .planner_agent import hypothesis_task, opposite_task
+from .planner_agent import hypothesis_task, opposite_task, pointed_task
 import logging
 
 logger = logging.getLogger(__name__)
@@ -27,9 +27,32 @@ def triage_info(state: SupervisorAgentState) -> str:
     return "\n\n".join(parts)
 
 
-def contradictions(analyses: list[dict]) -> list[str]:
+def known_services(ranking: list[dict], graph: dict | None) -> list[str]:
+    """Architecture Q: the services a points_to can name, in the detector's order: its ranking, then the other nodes of its graph."""
+    return list(dict.fromkeys([r["service"] for r in ranking] + list((graph or {}).get("nodes") or {})))
+
+
+def pointed(analyses: list[dict], known: list[str]) -> dict[str, list[str]]:
+    """Architecture Q: {service nobody investigated: the services whose investigators point to it}, the most pointed first.
+    points_to is free text: "geo and rate" names two services."""
+    investigated, by = {a["task"]["target_resource"] for a in analyses}, {}
+    for a in analyses:
+        for service in re.findall(r"[\w-]+", a["points_to"] or ""):
+            if service in known and service not in investigated and a["task"]["target_resource"] not in by.setdefault(service, []):
+                by[service].append(a["task"]["target_resource"])
+    return dict(sorted(by.items(), key=lambda kv: (-len(kv[1]), known.index(kv[0]))))
+
+
+def entered(since: dict | None) -> list[str]:
+    """Architecture Q: the services that entered alarm after the snapshot and were still in alarm at the last read."""
+    last = {c["service"]: c for c in (since or {}).get("changes", [])}
+    return [s for s, c in last.items() if c["in_alarm"]]
+
+
+def contradictions(analyses: list[dict], known: list[str] = (), new_alarms: list[str] = ()) -> list[str]:
     """Architecture Q: where the investigators disagree. A service its own one does not support while others point to it,
-    one refuted and supported in two rounds, and several supported ones."""
+    one refuted and supported in two rounds, several supported ones; and the leads nobody followed: a service the investigators
+    point to without an investigation of its own, one that entered alarm after the snapshot."""
     of = lambda verdict: list(dict.fromkeys(a["task"]["target_resource"] for a in analyses if a["verdict"] == verdict))
     supported, refuted, lines = of("supported"), of("refuted"), []
     for service in refuted + [s for s in of("inconclusive") if s not in refuted]:
@@ -42,20 +65,24 @@ def contradictions(analyses: list[dict]) -> list[str]:
             lines.append(f"- {service}: one investigator {own}, another one supported it.")
     if len(supported) > 1:
         lines.append(f"- {', '.join(supported)}: all supported, while one fault usually has one origin and the others suffer from it.")
+    for service, by in pointed(analyses, list(known)).items():
+        lines.append(f"- {service}: nobody investigated it, the investigators of {', '.join(by)} point to it.")
+    investigated = {a["task"]["target_resource"] for a in analyses}
+    lines += [f"- {s}: entered alarm after the snapshot, nobody investigated it." for s in new_alarms if s not in investigated]
     return lines
 
 
 def culprit(ranking: list[dict], analyses: list[dict]) -> str | None:
-    """Architecture Q: the service to name if there is a fault. The detector's first suspect stays, unless no investigator of its own supports it
-    and another service is supported by its own one. In code: told in words, the supervisor does not follow it (docs/s3_plan.md, 8.6)."""
+    """Architecture Q: the service its investigator supported, the first in the detector's order when several are. None when nobody
+    supported one: a service without evidence is never named, also when it is the detector's first suspect (docs/s3_plan.md, 12)."""
     supported = [a["task"]["target_resource"] for a in analyses if a["verdict"] == "supported"]
-    order = [r["service"] for r in ranking] + supported
-    return next((s for s in order if s in supported), order[0] if order else None)
+    return next((s for s in [r["service"] for r in ranking] + supported if s in supported), None)
 
 
 def discarded_first(ranking: list[dict], analyses: list[dict]) -> str | None:
-    """Architecture Q: the detector's first suspect, if its investigators discarded it. The service they accuse gets no investigation of its own:
-    on saved evidence it was confirmed 7 times in 8 though innocent, and `culprit` would name it (docs/s3_plan.md, 8.7)."""
+    """Architecture Q: the detector's first suspect, if its investigators discarded it. Looked at again only when they point to no service
+    that nobody investigated (`pointed`, which goes first). On the saved evidence of 20/12 the worker of an accused service confirmed
+    the accusation 7 times in 8 though innocent (docs/s3_plan.md, 8.7): the dev round of 12 counts it again."""
     first = ranking[0]["service"] if ranking else None
     own = {a["verdict"] for a in analyses if a["task"]["target_resource"] == first}
     return first if "refuted" in own and "supported" not in own else None
@@ -78,11 +105,22 @@ def supervisor_agent(state: SupervisorAgentState) -> dict:
     hypothesis = state.get("architecture") == "hypothesis"
     can_open_tasks = hypothesis and not state.get("new_tasks_used")
     ranking = state["info_graph"].get("ranking", []) if hypothesis else []
+    known = known_services(ranking, state["info_graph"].get("graph")) if hypothesis else []
 
-    if can_open_tasks and (first := discarded_first(ranking, rca_analyses)):
-        logger.info(f"Supervisor Decision: {first}, the detector's first suspect, was discarded. Looking at it again.")
-        again = opposite_task(first, max(task.priority for task in rca_tasks) + 1)
-        return {"final_report": {}, "rca_tasks": rca_tasks + [again], "tasks_to_be_executed": [again.priority], "new_tasks_used": True}
+    # Architecture Q, once, before the LLM: the services the investigators point to and nobody investigated, else the detector's first
+    # suspect its investigators discarded. The LLM keeps its own chance of new tasks (docs/s3_plan.md, 12)
+    if hypothesis and not state.get("auto_tasks_used") and rca_tasks:
+        last, done = max(task.priority for task in rca_tasks), {a["task"]["priority"] for a in rca_analyses}
+        if targets := list(pointed(rca_analyses, known).items())[:MAX_NEW_TASKS]:
+            waiting = {t.target_resource: t.priority for t in rca_tasks if t.status == "pending" and t.priority not in done}
+            new = [pointed_task(s, by, last + i) for i, (s, by) in enumerate([x for x in targets if x[0] not in waiting], 1)]
+            logger.info(f"Supervisor Decision: the investigators point to {[s for s, _ in targets]}, which nobody investigated. Looking at them.")
+            return {"final_report": {}, "rca_tasks": rca_tasks + new, "auto_tasks_used": True,
+                    "tasks_to_be_executed": [waiting[s] for s, _ in targets if s in waiting] + [t.priority for t in new]}
+        if first := discarded_first(ranking, rca_analyses):
+            logger.info(f"Supervisor Decision: {first}, the detector's first suspect, was discarded. Looking at it again.")
+            again = opposite_task(first, last + 1)
+            return {"final_report": {}, "rca_tasks": rca_tasks + [again], "tasks_to_be_executed": [again.priority], "auto_tasks_used": True}
 
     logger.info("Supervisor Agent is synthesizing findings to produce the final RCA diagnosis.")
     
@@ -125,9 +163,9 @@ def supervisor_agent(state: SupervisorAgentState) -> dict:
                 f"```json\n{json.dumps(analysis_for_prompt, indent=2)}\n```\n\n"
             ])
         rca_findings_info = "".join(rca_parts)
-        if hypothesis and (clashes := contradictions(rca_analyses)):
+        if hypothesis and (clashes := contradictions(rca_analyses, known, entered(read_snapshot().get("since")))):
             rca_findings_info += "## Contradictions\n\n" + "\n".join(clashes)
-    to_explain = culprit(ranking, rca_analyses) if hypothesis else None
+    confirmed = culprit(ranking, rca_analyses) if hypothesis else None
     
     # Add pending RCA tasks
     pending_tasks_info = ""
@@ -147,18 +185,18 @@ def supervisor_agent(state: SupervisorAgentState) -> dict:
                 ])
             pending_tasks_info = "\n".join(pending_parts)
     
-    supervisor_system_prompt = get_system_prompt(state, "supervisor_agent", SUPERVISOR_SYSTEM_PROMPT) #type: ignore
-    if hypothesis:
-        supervisor_system_prompt += HYPOTHESIS_SUPERVISOR_CONTEXT + (HYPOTHESIS_SUPERVISOR_NEW_TASKS if can_open_tasks else "")
+    supervisor_system_prompt = get_system_prompt(state, "supervisor_agent", HYPOTHESIS_SUPERVISOR_SYSTEM_PROMPT if hypothesis else SUPERVISOR_SYSTEM_PROMPT) #type: ignore
+    if can_open_tasks:
+        supervisor_system_prompt += HYPOTHESIS_SUPERVISOR_NEW_TASKS
     
     supervisor_prompt_template = ChatPromptTemplate.from_messages(
         [
             ("system", supervisor_system_prompt),
-            ("human", SUPERVISOR_HUMAN_PROMPT + (HYPOTHESIS_SUPERVISOR_SERVICE.replace("{service}", to_explain) if to_explain else "")),
+            ("human", SUPERVISOR_HUMAN_PROMPT + (HYPOTHESIS_SUPERVISOR_SERVICE.replace("{service}", confirmed) if confirmed else "")),
         ]
     )
     # Create and invoke chain
-    llm_with_decision = GPT5_MINI.with_structured_output(HypothesisSupervisorDecision if can_open_tasks else SupervisorDecision)
+    llm_with_decision = GPT5_MINI.with_structured_output(HypothesisSupervisorDecision if can_open_tasks else HypothesisSupervisorReport if hypothesis else SupervisorDecision)
     supervisor_chain = supervisor_prompt_template | llm_with_decision
     decision = supervisor_chain.invoke({
         "app_name": app_name,
@@ -182,9 +220,6 @@ def supervisor_agent(state: SupervisorAgentState) -> dict:
         if hypothesis and report.detection and not state["triage_decision"]["incident"] and not any(a["verdict"] == "supported" for a in rca_analyses):
             logger.warning(f"The report names a fault in {report.localization}, which no investigator supported after a triage that saw none: no fault")
             report.root_cause, report.affected_resources, report.detection, report.localization = NO_FAULT, [], False, None
-        if to_explain and decision.final_report.detection and decision.final_report.localization != [to_explain]: # type: ignore
-            logger.warning(f"The report names {decision.final_report.localization}: replaced with {to_explain}") # type: ignore
-            decision.final_report.localization = [to_explain] # type: ignore
         # Return final report and clear tasks list
         return {
             "final_report": decision.final_report.model_dump(), # type: ignore

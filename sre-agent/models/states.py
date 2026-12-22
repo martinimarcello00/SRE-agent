@@ -65,6 +65,7 @@ class SupervisorAgentState(TypedDict):
     info_graph: NotRequired[dict]
     triage_decision: NotRequired[dict]
     new_tasks_used: NotRequired[bool]
+    auto_tasks_used: NotRequired[bool]
     prompts_config: Dict[str, str]
 
 
@@ -91,6 +92,7 @@ class SreParentState(TypedDict):
     # Architecture "hypothesis" only
     triage_decision: NotRequired[dict]  # the triage-verifier's judgement, hypotheses and discarded services
     new_tasks_used: NotRequired[bool]  # the supervisor may open new tasks once
+    auto_tasks_used: NotRequired[bool]  # the code opens tasks once: on the services the investigators point to, else on the detector's first suspect
 
     # Planner agent
     rca_tasks: List[RCATask]

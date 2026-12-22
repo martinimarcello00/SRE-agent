@@ -11,6 +11,7 @@ from .schemas import (
     Hypothesis,
     Discarded,
     TriageDecision,
+    HypothesisSupervisorReport,
     HypothesisSupervisorDecision
 )
 
@@ -35,6 +36,7 @@ __all__ = [
     'Hypothesis',
     'Discarded',
     'TriageDecision',
+    'HypothesisSupervisorReport',
     'HypothesisSupervisorDecision',
     # States
     'TriageAgentState',
