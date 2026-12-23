@@ -100,3 +100,7 @@ Your task is to **reconstruct a concise but complete summary** of the RCA invest
      - Summaries of confirmed or disproven hypotheses  
    - Avoid repetition: merge overlapping insights into one clear statement.
 """
+
+# F + Orcrist and M + Orcrist: get_anomalies is one more tool definition, which nothing else in their flow names. One line says
+# that the detector exists and what it is, not when to use it (docs/plan.md, F7, 23/12). Q's workers have the detector in their card.
+DETECTOR_TOOL_LINE = "\nAn anomaly detector, Orcrist, watches every service: get_anomalies gives its current reading.\n"

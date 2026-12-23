@@ -65,7 +65,7 @@ async def run_sre_agent(
             workers return a verdict on each, and the supervisor may open new tasks once.
         evidence: None or "none" runs without the anomaly detector; "orcrist" starts from its snapshot, the file named by
             ANOMALY_SNAPSHOT: in the triage's data with "multi_agent", in the triage-verifier with "hypothesis". "tool" (multi_agent
-            only) starts as "none" and has get_anomalies, the detector's last reading (ANOMALY_LATEST), as every arm with the detector.
+            and react_baseline) starts as "none" and has get_anomalies, the detector's last reading (ANOMALY_LATEST), as every arm with the detector.
             With "hypothesis" a snapshot without alarm ends the run there: no fault, no LLM called (NO_ALARM).
 
     Returns:
@@ -83,7 +83,8 @@ async def run_sre_agent(
 
     evidence = evidence or "none"
     if evidence not in (("none", "orcrist", "tool") if selected_architecture == "multi_agent" else
-                        ("orcrist",) if selected_architecture == "hypothesis" else ("none",)):
+                        ("orcrist",) if selected_architecture == "hypothesis" else
+                        ("none", "tool") if selected_architecture == "react_baseline" else ("none",)):
         raise ValueError(f"Unsupported evidence for {selected_architecture}: {evidence!r}")
     # The tools are loaded at import, get_anomalies among them if the variable is set: an arm without the detector must not see it
     if (evidence == "orcrist") != bool(os.environ.get("ANOMALY_SNAPSHOT")) or (evidence != "none") != bool(os.environ.get("ANOMALY_LATEST")):

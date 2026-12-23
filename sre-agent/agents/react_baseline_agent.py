@@ -1,4 +1,5 @@
 """Single-agent ReAct baseline: one agent with every MCP tool (datagraph included), no triage/planner/supervisor."""
+import os
 from typing import Annotated, List, Optional, TypedDict
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -9,7 +10,7 @@ from langgraph.prebuilt import tools_condition, ToolNode
 from langgraph.types import Command
 
 from models import FinalReport
-from prompts import REACT_BASELINE_SYSTEM_PROMPT, REACT_BASELINE_HUMAN_PROMPT
+from prompts import REACT_BASELINE_SYSTEM_PROMPT, REACT_BASELINE_HUMAN_PROMPT, DETECTOR_TOOL_LINE
 from tools import TOOLS
 from utils import get_system_prompt
 from config import GPT5_MINI, settings as config_settings
@@ -95,7 +96,7 @@ Do NOT make any more tool calls. Submit your report immediately.
 """
 
     system_message = SystemMessage(content=get_system_prompt(
-        state, "react_baseline", REACT_BASELINE_SYSTEM_PROMPT))  # type: ignore
+        state, "react_baseline", REACT_BASELINE_SYSTEM_PROMPT) + (DETECTOR_TOOL_LINE if os.environ.get("ANOMALY_LATEST") else ""))  # type: ignore
     human_message = HumanMessage(content=REACT_BASELINE_HUMAN_PROMPT.format(
         app_summary=state["app_summary"],
         target_namespace=state["target_namespace"],

@@ -2,6 +2,7 @@
 # No cluster / API key needed: `tools` and `config` are stubbed (importing them would connect to the MCP servers).
 import asyncio
 import importlib.util
+import os
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -40,6 +41,7 @@ fake_config.settings = SimpleNamespace(MAX_TOOL_CALLS=2)
 fake_tools = ModuleType("tools")
 fake_tools.TOOLS = [kubectl_get]
 sys.modules.update(config=fake_config, tools=fake_tools)
+os.environ.pop("ANOMALY_LATEST", None)
 
 # load the file directly: importing the `agents` package would pull in every other agent
 spec = importlib.util.spec_from_file_location("react_baseline_agent", "agents/react_baseline_agent.py")
@@ -72,4 +74,13 @@ llm.invoke = lambda msgs: (prompts.append(msgs[1].content), script.pop(0))[1]
 run()
 assert "⚠️" not in prompts[0] and "⚠️" not in prompts[1]
 assert "BUDGET WARNING" in prompts[2] and "BUDGET EXCEEDED" in prompts[4]
+
+# M + Orcrist: with get_anomalies the system prompt is M's and the line that names the detector; without it, M's
+systems = []
+llm.invoke = lambda msgs: (systems.append(msgs[0].content), call("submit_final_report", REPORT, 1))[1]
+os.environ["ANOMALY_LATEST"] = "latest.json"
+run()
+del os.environ["ANOMALY_LATEST"]
+run()
+assert systems == [module.REACT_BASELINE_SYSTEM_PROMPT + module.DETECTOR_TOOL_LINE, module.REACT_BASELINE_SYSTEM_PROMPT]
 print("ok")

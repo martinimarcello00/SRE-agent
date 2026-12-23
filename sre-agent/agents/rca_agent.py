@@ -1,10 +1,11 @@
 """RCA Agent Worker - Performs focused root cause analysis investigations."""
+import os
 from langgraph.graph import START, END, StateGraph
 from langgraph.prebuilt import tools_condition, ToolNode
 from langchain_core.messages import AIMessage, SystemMessage, HumanMessage
 
 from models import RcaAgentState, RCAAgentExplaination
-from prompts import RCA_SYSTEM_PROMPT, RCA_HUMAN_PROMPT, EXPLAIN_ANALYSIS_PROMPT, HYPOTHESIS_RCA_SYSTEM_PROMPT, HYPOTHESIS_RCA_CARD
+from prompts import RCA_SYSTEM_PROMPT, RCA_HUMAN_PROMPT, EXPLAIN_ANALYSIS_PROMPT, HYPOTHESIS_RCA_SYSTEM_PROMPT, HYPOTHESIS_RCA_CARD, DETECTOR_TOOL_LINE
 from tools import TOOLS, submit_final_diagnosis, submit_verdict
 from utils import count_tool_calls, count_non_submission_tool_calls, get_system_prompt
 from config import GPT5_MINI, settings as config_settings
@@ -42,6 +43,8 @@ Do NOT make any more tool calls. Submit your diagnosis immediately.
 
     default_prompt = HYPOTHESIS_RCA_SYSTEM_PROMPT if card else RCA_SYSTEM_PROMPT
     rca_system_prompt = get_system_prompt(state, "rca_agent", default_prompt, state_key="rca_prompts_config") #type: ignore
+    if not card and os.environ.get("ANOMALY_LATEST"):  # the arm has get_anomalies (launch_experiment checks it)
+        rca_system_prompt += DETECTOR_TOOL_LINE
 
     system_message = SystemMessage(content=rca_system_prompt)
     human_message = HumanMessage(content=RCA_HUMAN_PROMPT.format(

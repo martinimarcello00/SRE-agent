@@ -134,6 +134,7 @@ done = {a["task"]["priority"]: a for a in result["rca_analyses_list"]}
 assert sorted(done) == [1, 2, 3, 4, 5, 6], sorted(done)  # 1 because both investigators point to rate, then 4 and the new ones
 assert all(a["verdict"] == ("inconclusive" if a["task"]["target_resource"] == "search" else "refuted") and a["points_to"] == "geo and rate" and a["tools_stats"] == {"kubectl_get": 2, "submit_verdict": 1} for a in done.values()), done[2]
 workers = with_tool("submit_verdict")
+assert not any(prompts.DETECTOR_TOOL_LINE in w[1] for w in workers)  # Q has the detector in its cards, its prompts unchanged
 assert all(s[0] == ["kubectl_get", "submit_verdict"] and s[1] == prompts.HYPOTHESIS_RCA_SYSTEM_PROMPT for s in workers)
 assert all(s[3] == {"tool_choice": "any", "parallel_tool_calls": True} for s in workers)  # never a plain text, which would lose the verdict
 round1 = {s[2].split("named '")[1].split("'")[0] for s in workers if "earlier investigators" not in s[2]}
@@ -259,14 +260,16 @@ def f_run(**kw):
 result, with_detector = f_run()
 assert "### Anomaly Detector" in with_detector[0][2] and with_detector[0][2].rstrip().endswith("SNAPSHOT TEXT {with braces}")
 assert result["evidence"] == "orcrist" and result["final_report"]["localization"] == ["geo"]
-del os.environ["ANOMALY_SNAPSHOT"]  # F with the tool: as F, nothing of the detector in its prompts
+del os.environ["ANOMALY_SNAPSHOT"]  # F with the tool: as F, and one line that names the tool in its workers' prompt
 result, with_tool = f_run(evidence="tool")
 assert "evidence" not in result and "info_graph" not in result  # the detector only through the tool
 del os.environ["ANOMALY_LATEST"]  # F alone, as an existing configuration runs it
 result, without = f_run(evidence=None)
-assert [s[:3] for s in with_tool] == [s[:3] for s in without]
+expected = [s[:3] for s in without]
+expected[2] = (expected[2][0], expected[2][1] + prompts.DETECTOR_TOOL_LINE, expected[2][2])
+assert [s[:3] for s in with_tool] == expected
 assert "evidence" not in result and "info_graph" not in result and "triage_decision" not in result
-assert without[0][2] == with_detector[0][2].split("\n### Anomaly Detector")[0] and [s[:3] for s in without[1:]] == [s[:3] for s in with_detector[1:]]
+assert without[0][2] == with_detector[0][2].split("\n### Anomaly Detector")[0] and [s[:3] for s in with_detector[1:]] == expected[1:]  # it has the tool too
 assert [s[0] for s in without] == [SymptomList, agents["planner"].RCATaskList, ["kubectl_get", "submit_final_diagnosis"], SupervisorDecision]
 assert "All planned RCA tasks have been completed." in without[-1][2]  # its only task is done: not pending any more
 assert without[-1][1] == prompts.SUPERVISOR_SYSTEM_PROMPT and without[2][1] == prompts.RCA_SYSTEM_PROMPT and without[2][3] == {"parallel_tool_calls": True}
@@ -286,9 +289,20 @@ for bad, env in (({"evidence": "orcrist"}, ()), ({"architecture": "hypothesis"},
     except ValueError:
         pass
 
-# --- the configurations: only the two new ones have evidence, and Q has F's budgets
+# M takes the tool: with it, only the variable of the tool is missing here
+for key in ("ANOMALY_SNAPSHOT", "ANOMALY_LATEST"):
+    os.environ.pop(key, None)
+try:
+    run(FakeLLM(), architecture="react_baseline", evidence="tool")
+    raise AssertionError("ran without ANOMALY_LATEST")
+except ValueError as error:
+    assert "own process" in str(error), error
+
+# --- the configurations: only the arms with the detector have evidence, Q has F's budgets, M + Orcrist has M's
 configs = {p.name: json.loads(p.read_text()) for p in Path("experiments_runner/agent-configurations").glob("*.json")}
-assert {n for n, c in configs.items() if "evidence" in c} == {"hypothesis-orcrist-p2-b7.json", "react-tool-free-planning-orcrist-p2-b7.json"}
+assert {n for n, c in configs.items() if "evidence" in c} == {"hypothesis-orcrist-p2-b7.json", "react-tool-free-planning-orcrist-p2-b7.json", "react-baseline-orcrist-b14.json"}
+m, mo = configs["react-baseline-b14.json"], configs["react-baseline-orcrist-b14.json"]
+assert all(m[k] == mo[k] for k in ("architecture", "MAX_TOOL_CALLS", "prompts_config")) and mo["evidence"] == "tool"
 assert len({c["id"] for c in configs.values()}) == len(configs)
 f, q, fo = (configs[n] for n in ("react-tool-free-planning-p2-b7.json", "hypothesis-orcrist-p2-b7.json", "react-tool-free-planning-orcrist-p2-b7.json"))
 assert all(f[k] == q[k] == fo[k] for k in ("MAX_TOOL_CALLS", "RCA_TASKS_PER_ITERATION")) and fo["prompts_config"] == f["prompts_config"] and fo["evidence"] == "tool"
