@@ -10,9 +10,9 @@ A run counts only if Jaeger lost no span. One file per run and agent; `table.txt
 
 | agent | localization (faults) | RCA mean (faults) | no-fault runs right | tokens per run |
 |---|---|---|---|---|
-| Q | 44/47 | 3.72 | 5/6 | 62k |
-| F | 29/46 | 3.07 | 6/6 | 47k |
-| M | 38/47 | 3.23 | 6/6 | 28k |
+| Q | 45/48 | 3.71 | 5/6 | 62k |
+| F | 30/47 | 3.11 | 6/6 | 48k |
+| M | 39/48 | 3.21 | 6/6 | 28k |
 
 Per scenario, each cell gives the repetitions in order: ✓ or ✗ for the localization (for a no-fault scenario, ✓ when the agent reported no fault), then the RCA score.
 
@@ -34,9 +34,8 @@ Per scenario, each cell gives the repetitions in order: ✓ or ✗ for the local
 | noop_social_network | ✗1 ✓5 ✓5 | ✓5 ✓5 ✓5 | ✓5 ✓5 ✓5 |
 | port_misconfig_post_storage_social_network | ✓2 ✗1 ✓5 | ✗2 ✓4 | ✓5 ✓2 ✓2 |
 | port_misconfig_text_social_network | ✓4 ✓3 ✓5 | ✓4 ✓2 ✗3 | ✓5 ✓5 ✓5 |
-| port_misconfig_user_social_network | ✓3 ✓2 | ✓2 ✓5 | ✓3 ✗1 |
+| port_misconfig_user_social_network | ✓3 ✓3 ✓2 | ✓5 ✓2 ✓5 | ✓2 ✓3 ✗1 |
 | scale_pod_zero_social_network | ✓4 ✓5 ✓5 | ✓5 ✓3 ✓5 | ✓5 ✓5 ✓5 |
 
 - `auth_miss_mongoDB`: the runs of 24/12, after the Social TLS certificates were renewed (aiopslab-applications 1a8eac4). With the expired ones mongod did not start, which is not the fault of the ground truth; those runs are not here.
 - `pod_failure`: judged again with the ground truth of 3649a3b, which describes the pause image put in the running container. The first score is in `evaluation_old_gt`.
-- `port_misconfig_user`: r1 is missing, Jaeger lost spans at 160 requests/s in its 3 attempts.
