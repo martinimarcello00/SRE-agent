@@ -1,0 +1,2169 @@
+{
+  "architecture": "hypothesis",
+  "app_name": "Social Network",
+  "app_summary": "A social network with unidirectional follow relationships, implemented with loosely-coupled microservices, communicating with each other via Thrift RPCs. Supported Operations: Create text post (optional media: image, video, shortened URL, user tag), Read post, Read entire user timeline, Receive recommendations on which users to follow, Search database for user or post, Register/Login using user credentials, Follow/Unfollow user",
+  "target_namespace": "test-social-network",
+  "trace_service_starting_point": "nginx-thrift",
+  "problematic_pods": {},
+  "slow_traces": {},
+  "problematic_metrics": {},
+  "problematic_traces": {},
+  "symptoms": [],
+  "triage_analysis": {
+    "tools_stats": {
+      "get_traces": 1,
+      "submit_triage": 1
+    },
+    "message_history": [
+      {
+        "type": "AIMessage",
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "get_traces",
+            "args": {
+              "service_name": "nginx-thrift",
+              "only_errors": false,
+              "min_duration_ms": 50,
+              "minutes": 5
+            },
+            "id": "call_7ac606b9eaf94314a11f8d14170af07a",
+            "type": "tool_call"
+          }
+        ]
+      },
+      {
+        "type": "ToolMessage",
+        "content": "{\n  \"service\": \"nginx-thrift\",\n  \"window\": \"08:12:48-08:17:48 UTC (last 5.0 min)\",\n  \"filter\": \"a duration of at least 50 ms\",\n  \"traces_count\": 20,\n  \"groups\": [\n    {\n      \"traces\": \"20 of 20\",\n      \"newest_utc\": \"08:17:48\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time waiting for this call\",\n        \"service\": \"url-shorten-service\",\n        \"operation\": \"url_mongo_insert_client\",\n        \"duration_ms\": 299.5,\n        \"calls\": \"url-shorten-mongodb\"\n      },\n      \"latency_ms\": {\n        \"median\": 303.2,\n        \"max\": 305.0\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> user-service -> compose-post-service -> media-service -> unique-id-service -> text-service -> user-mention-service -> url-shorten-service\",\n      \"trace_ids\": [\n        \"962d997adfbae201\",\n        \"2ee183dcb10bfcce\",\n        \"967eca7263569bd8\"\n      ]\n    }\n  ]\n}"
+      },
+      {
+        "type": "AIMessage",
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "submit_triage",
+            "args": {
+              "rationale": "There is a fault now: nginx-thrift p95 jumped from 8.62 ms normal to 304 ms, and a trace from the entry point shows the slow path spending almost all of its time waiting in url-shorten-service -> url-shorten-mongodb (url_mongo_insert_client ~299 ms). The snapshot also has explicit new error lines in text-service, url-shorten-service, and compose-post-service, and url-shorten-service logs MongoDB serverSelectionTimeoutMS / connection-closed errors. This is a latency fault rooted in the URL-shortening path, not a no-impact false alarm.",
+              "incident": true,
+              "confidence": "high",
+              "hypotheses": [
+                {
+                  "service": "url-shorten-mongodb",
+                  "status": "probable",
+                  "claim": "url-shorten-service is waiting ~299 ms on url-shorten-mongodb versus 0.51 ms normal, and the database shows abnormal network latency (net_p50/net_p95 up) with much lower rx_bytes, matching the MongoDB connection/serverSelectionTimeout errors logged by url-shorten-service.",
+                  "alternative": "url-shorten-service is retrying or misbehaving and making the database look slow, so the service rather than the database is the true origin.",
+                  "suggested_tools": [
+                    "get_logs",
+                    "get_metrics_range",
+                    "get_pods_from_service",
+                    "kubectl_describe"
+                  ],
+                  "investigate_now": true
+                },
+                {
+                  "service": "text-service",
+                  "status": "to_investigate",
+                  "claim": "text-service has new errors, but they are downstream failures to upload/get shortened URLs from url-shorten-service, alongside a p95 of 302 ms and 87 threads; it is likely a symptom on the post-processing path rather than the origin.",
+                  "alternative": "text-service has its own bug or resource issue independent of url-shorten-service and url-shorten-mongodb.",
+                  "suggested_tools": [
+                    "get_traces",
+                    "get_logs",
+                    "get_metrics_range"
+                  ],
+                  "investigate_now": true
+                },
+                {
+                  "service": "url-shorten-service",
+                  "status": "to_investigate",
+                  "claim": "url-shorten-service itself is erroring and slow, but its own logs point to MongoDB server-selection timeouts and its traces spend most time waiting on url-shorten-mongodb, so it is more likely the affected middle layer than the root cause.",
+                  "alternative": "url-shorten-service has its own regression or overload, and url-shorten-mongodb is only a bystander.",
+                  "suggested_tools": [
+                    "get_traces",
+                    "get_logs",
+                    "get_metrics_range"
+                  ],
+                  "investigate_now": false
+                }
+              ],
+              "discarded": [
+                {
+                  "service": "compose-post-service",
+                  "reason": "Its errors are upstream symptoms from text-service ('Failed to send compose-text'), while the deeper traces and logs point farther down the chain to url-shorten-service / url-shorten-mongodb."
+                },
+                {
+                  "service": "user-mention-service",
+                  "reason": "It has no signal of its own and normal latency, so it is not implicated by the snapshot."
+                },
+                {
+                  "service": "nginx-thrift",
+                  "reason": "It is only the entry point showing the user-visible slowdown; the traces localize the delay inside the URL-shortening path."
+                }
+              ]
+            },
+            "id": "call_8efaec475ef6414abedaeb80cb5aae09",
+            "type": "tool_call"
+          }
+        ]
+      },
+      {
+        "type": "ToolMessage",
+        "content": "Triage submitted successfully."
+      }
+    ]
+  },
+  "evidence": "orcrist",
+  "info_graph": {
+    "app": "social",
+    "ranking": [
+      {
+        "service": "text-service",
+        "rank": 1,
+        "degree": 50.06,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100220.0,
+        "features": [
+          {
+            "feature": "threads",
+            "share": 0.632,
+            "direction": "up",
+            "observed": 87.0,
+            "expected": 5.535,
+            "unit": "threads",
+            "normal": [
+              4.279,
+              7.09
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.144,
+            "direction": "up",
+            "observed": 1904.0,
+            "expected": 551.3,
+            "unit": "pkt/s",
+            "normal": [
+              444.9,
+              683.1
+            ]
+          },
+          {
+            "feature": "tx_packets",
+            "share": 0.134,
+            "direction": "up",
+            "observed": 1934.0,
+            "expected": 584.5,
+            "unit": "pkt/s",
+            "normal": [
+              473.6,
+              721.3
+            ]
+          }
+        ]
+      },
+      {
+        "service": "url-shorten-service",
+        "rank": 2,
+        "degree": 28.03,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100220.0,
+        "features": [
+          {
+            "feature": "threads",
+            "share": 0.546,
+            "direction": "up",
+            "observed": 98.0,
+            "expected": 5.944,
+            "unit": "threads",
+            "normal": [
+              4.584,
+              7.635
+            ]
+          },
+          {
+            "feature": "tx_bytes",
+            "share": 0.109,
+            "direction": "down",
+            "observed": 65570.0,
+            "expected": 215100.0,
+            "unit": "B/s",
+            "normal": [
+              168600.0,
+              274400.0
+            ]
+          },
+          {
+            "feature": "mem_rss",
+            "share": 0.091,
+            "direction": "up",
+            "observed": 1.977,
+            "expected": 0.01015,
+            "unit": "MiB/step",
+            "normal": [
+              -0.2105,
+              0.2352
+            ]
+          }
+        ]
+      },
+      {
+        "service": "url-shorten-mongodb",
+        "rank": 3,
+        "degree": 23.54,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100220.0,
+        "features": [
+          {
+            "feature": "net_p50_ms",
+            "share": 0.38,
+            "direction": "up",
+            "observed": 212.5,
+            "expected": 0.4723,
+            "unit": "ms",
+            "normal": [
+              0.1951,
+              0.8137
+            ]
+          },
+          {
+            "feature": "net_p95_ms",
+            "share": 0.352,
+            "direction": "up",
+            "observed": 199.3,
+            "expected": 0.6662,
+            "unit": "ms",
+            "normal": [
+              0.3501,
+              1.056
+            ]
+          },
+          {
+            "feature": "rx_bytes",
+            "share": 0.079,
+            "direction": "down",
+            "observed": 1155.0,
+            "expected": 11530.0,
+            "unit": "B/s",
+            "normal": [
+              7036.0,
+              18900.0
+            ]
+          }
+        ]
+      },
+      {
+        "service": "home-timeline-redis",
+        "rank": 4,
+        "degree": 15.34,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100250.0,
+        "features": [
+          {
+            "feature": "rx_bytes",
+            "share": 0.426,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 19930.0,
+            "unit": "B/s",
+            "normal": [
+              13260.0,
+              29940.0
+            ]
+          },
+          {
+            "feature": "tx_bytes",
+            "share": 0.36,
+            "direction": "down",
+            "observed": 4.474,
+            "expected": 2088.0,
+            "unit": "B/s",
+            "normal": [
+              1552.0,
+              2809.0
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.105,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 15.05,
+            "unit": "pkt/s",
+            "normal": [
+              11.71,
+              19.25
+            ]
+          }
+        ]
+      },
+      {
+        "service": "social-graph-redis",
+        "rank": 5,
+        "degree": 10.09,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100250.0,
+        "features": [
+          {
+            "feature": "tx_bytes",
+            "share": 0.483,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 1559.0,
+            "unit": "B/s",
+            "normal": [
+              1183.0,
+              2055.0
+            ]
+          },
+          {
+            "feature": "rx_bytes",
+            "share": 0.419,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 699.5,
+            "unit": "B/s",
+            "normal": [
+              551.4,
+              887.3
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.049,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 8.07,
+            "unit": "pkt/s",
+            "normal": [
+              6.065,
+              10.64
+            ]
+          }
+        ]
+      },
+      {
+        "service": "post-storage-service",
+        "rank": 6,
+        "degree": 9.87,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100250.0,
+        "features": [
+          {
+            "feature": "tx_bytes",
+            "share": 0.401,
+            "direction": "down",
+            "observed": 25.41,
+            "expected": 17640.0,
+            "unit": "B/s",
+            "normal": [
+              11220.0,
+              27740.0
+            ]
+          },
+          {
+            "feature": "rx_bytes",
+            "share": 0.277,
+            "direction": "down",
+            "observed": 51.49,
+            "expected": 12920.0,
+            "unit": "B/s",
+            "normal": [
+              7290.0,
+              22900.0
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.123,
+            "direction": "down",
+            "observed": 0.1337,
+            "expected": 29.68,
+            "unit": "pkt/s",
+            "normal": [
+              22.67,
+              38.78
+            ]
+          }
+        ]
+      },
+      {
+        "service": "compose-post-service",
+        "rank": 7,
+        "degree": 7.18,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100220.0,
+        "features": [
+          {
+            "feature": "threads",
+            "share": 0.406,
+            "direction": "up",
+            "observed": 175.5,
+            "expected": 45.32,
+            "unit": "threads",
+            "normal": [
+              36.28,
+              56.55
+            ]
+          },
+          {
+            "feature": "mem_rss",
+            "share": 0.352,
+            "direction": "up",
+            "observed": 2.602,
+            "expected": 0.0294,
+            "unit": "MiB/step",
+            "normal": [
+              -0.1894,
+              0.2604
+            ]
+          },
+          {
+            "feature": "mem_working_set",
+            "share": 0.072,
+            "direction": "up",
+            "observed": 5.336,
+            "expected": 0.02749,
+            "unit": "MiB/step",
+            "normal": [
+              -0.8827,
+              0.9876
+            ]
+          }
+        ]
+      },
+      {
+        "service": "user-timeline-service",
+        "rank": 8,
+        "degree": 5.78,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100250.0,
+        "features": [
+          {
+            "feature": "tx_packets",
+            "share": 0.312,
+            "direction": "down",
+            "observed": 0.1897,
+            "expected": 39.14,
+            "unit": "pkt/s",
+            "normal": [
+              30.56,
+              50.06
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.29,
+            "direction": "down",
+            "observed": 0.09483,
+            "expected": 31.32,
+            "unit": "pkt/s",
+            "normal": [
+              24.46,
+              40.02
+            ]
+          },
+          {
+            "feature": "tx_bytes",
+            "share": 0.181,
+            "direction": "down",
+            "observed": 18.02,
+            "expected": 10430.0,
+            "unit": "B/s",
+            "normal": [
+              4925.0,
+              22090.0
+            ]
+          }
+        ]
+      },
+      {
+        "service": "home-timeline-service",
+        "rank": 9,
+        "degree": 5.05,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100250.0,
+        "features": [
+          {
+            "feature": "rx_bytes",
+            "share": 0.349,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 12930.0,
+            "unit": "B/s",
+            "normal": [
+              6675.0,
+              25050.0
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.233,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 38.43,
+            "unit": "pkt/s",
+            "normal": [
+              30.16,
+              48.9
+            ]
+          },
+          {
+            "feature": "tx_packets",
+            "share": 0.138,
+            "direction": "down",
+            "observed": 1.391,
+            "expected": 39.57,
+            "unit": "pkt/s",
+            "normal": [
+              32.11,
+              48.69
+            ]
+          }
+        ]
+      },
+      {
+        "service": "user-timeline-mongodb",
+        "rank": 10,
+        "degree": 1.74,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100220.0,
+        "features": [
+          {
+            "feature": "rx_bytes",
+            "share": 0.625,
+            "direction": "down",
+            "observed": 15.97,
+            "expected": 1399.0,
+            "unit": "B/s",
+            "normal": [
+              956.2,
+              2048.0
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.172,
+            "direction": "down",
+            "observed": 0.1681,
+            "expected": 8.458,
+            "unit": "pkt/s",
+            "normal": [
+              6.546,
+              10.85
+            ]
+          },
+          {
+            "feature": "tx_packets",
+            "share": 0.106,
+            "direction": "down",
+            "observed": 0.08407,
+            "expected": 4.534,
+            "unit": "pkt/s",
+            "normal": [
+              3.488,
+              5.823
+            ]
+          }
+        ]
+      },
+      {
+        "service": "social-graph-service",
+        "rank": 11,
+        "degree": 1.43,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100250.0,
+        "features": [
+          {
+            "feature": "rps",
+            "share": 0.371,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 5.234,
+            "unit": "req/s",
+            "normal": [
+              3.097,
+              8.487
+            ]
+          },
+          {
+            "feature": "calls_in",
+            "share": 0.32,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 4.592,
+            "unit": "calls/s",
+            "normal": [
+              2.527,
+              7.867
+            ]
+          },
+          {
+            "feature": "cpu_system",
+            "share": 0.104,
+            "direction": "down",
+            "observed": 0.01743,
+            "expected": 1.951,
+            "unit": "mC",
+            "normal": [
+              1.181,
+              2.993
+            ]
+          }
+        ]
+      },
+      {
+        "service": "post-storage-mongodb",
+        "rank": 12,
+        "degree": 1.36,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100220.0,
+        "features": [
+          {
+            "feature": "calls_in",
+            "share": 0.806,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 17.66,
+            "unit": "calls/s",
+            "normal": [
+              12.89,
+              24.07
+            ]
+          },
+          {
+            "feature": "cpu_system",
+            "share": 0.098,
+            "direction": "down",
+            "observed": 0.4249,
+            "expected": 2.901,
+            "unit": "mC",
+            "normal": [
+              2.06,
+              3.974
+            ]
+          },
+          {
+            "feature": "cpu_user",
+            "share": 0.033,
+            "direction": "down",
+            "observed": 2.485,
+            "expected": 7.563,
+            "unit": "mC",
+            "normal": [
+              4.291,
+              12.86
+            ]
+          }
+        ]
+      },
+      {
+        "service": "user-timeline-redis",
+        "rank": 13,
+        "degree": 1.17,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798100250.0,
+        "features": [
+          {
+            "feature": "calls_in",
+            "share": 0.883,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 15.62,
+            "unit": "calls/s",
+            "normal": [
+              10.72,
+              22.58
+            ]
+          },
+          {
+            "feature": "cpu_system",
+            "share": 0.069,
+            "direction": "down",
+            "observed": 0.2358,
+            "expected": 1.47,
+            "unit": "mC",
+            "normal": [
+              0.9266,
+              2.166
+            ]
+          },
+          {
+            "feature": "tx_packets",
+            "share": 0.033,
+            "direction": "up",
+            "observed": 26.08,
+            "expected": 16.68,
+            "unit": "pkt/s",
+            "normal": [
+              12.67,
+              21.87
+            ]
+          }
+        ]
+      },
+      {
+        "service": "media-frontend",
+        "rank": 14,
+        "degree": 1.0,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "nginx-thrift",
+        "rank": 15,
+        "degree": 0.48,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-service",
+        "rank": 16,
+        "degree": 0.44,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-service",
+        "rank": 17,
+        "degree": 0.37,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "unique-id-service",
+        "rank": 18,
+        "degree": 0.35,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-memcached",
+        "rank": 19,
+        "degree": 0.23,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-mention-service",
+        "rank": 20,
+        "degree": 0.11,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-mongodb",
+        "rank": 21,
+        "degree": 0.09,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "social-graph-mongodb",
+        "rank": 22,
+        "degree": 0.09,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-mongodb",
+        "rank": 23,
+        "degree": 0.07,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-memcached",
+        "rank": 24,
+        "degree": 0.03,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "url-shorten-memcached",
+        "rank": 25,
+        "degree": 0.01,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "post-storage-memcached",
+        "rank": 26,
+        "degree": 0.01,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      }
+    ],
+    "graph": {
+      "t_alarm": 1798100220.0,
+      "t_snap": 1798100250.0,
+      "t_normal": [
+        1798099899.0,
+        1798100160.0
+      ],
+      "alarm": true,
+      "entry": "nginx-thrift",
+      "impact": {
+        "rps": 158.6667,
+        "p95_ms": 304.363,
+        "slow": 0.0,
+        "errors": 0.0,
+        "failed": 0.0,
+        "rps_normal": 9.8595,
+        "p95_ms_normal": 8.6195,
+        "slow_normal": 0.0,
+        "errors_normal": 0.0,
+        "failed_normal": 0.0
+      },
+      "origins": {},
+      "nodes": {
+        "text-service": {
+          "kind": "Service",
+          "description": "Processes the text of a new post: resolves its @mentions and shortens its URLs.",
+          "why": [
+            "Orcrist #1",
+            "named in the new error lines of compose-post-service",
+            "new error lines"
+          ],
+          "rank": 1,
+          "degree": 50.06,
+          "in_alarm": true,
+          "since": 1798100220.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "threads",
+              "share": 0.632,
+              "direction": "up",
+              "observed": 87.0,
+              "expected": 5.535,
+              "unit": "threads",
+              "normal": [
+                4.279,
+                7.09
+              ]
+            },
+            {
+              "feature": "rx_packets",
+              "share": 0.144,
+              "direction": "up",
+              "observed": 1904.0,
+              "expected": 551.3,
+              "unit": "pkt/s",
+              "normal": [
+                444.9,
+                683.1
+              ]
+            },
+            {
+              "feature": "tx_packets",
+              "share": 0.134,
+              "direction": "up",
+              "observed": 1934.0,
+              "expected": 584.5,
+              "unit": "pkt/s",
+              "normal": [
+                473.6,
+                721.3
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 158.6667,
+            "p95_ms": 301.74,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 4.8595,
+            "p95_ms_normal": 2.091,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": [
+            {
+              "count": 7036,
+              "level": "error",
+              "example": "Failed to upload urls to url-shorten-service",
+              "named": [
+                "url-shorten-service"
+              ]
+            },
+            {
+              "count": 7035,
+              "level": "error",
+              "example": "Failed to get shortened urls from url-shorten-service",
+              "named": [
+                "url-shorten-service"
+              ]
+            }
+          ]
+        },
+        "url-shorten-service": {
+          "kind": "Service",
+          "description": "Shortens the URLs in a post.",
+          "why": [
+            "Orcrist #2",
+            "named in the new error lines of text-service",
+            "new error lines"
+          ],
+          "rank": 2,
+          "degree": 28.03,
+          "in_alarm": true,
+          "since": 1798100220.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "threads",
+              "share": 0.546,
+              "direction": "up",
+              "observed": 98.0,
+              "expected": 5.944,
+              "unit": "threads",
+              "normal": [
+                4.584,
+                7.635
+              ]
+            },
+            {
+              "feature": "tx_bytes",
+              "share": 0.109,
+              "direction": "down",
+              "observed": 65570.0,
+              "expected": 215100.0,
+              "unit": "B/s",
+              "normal": [
+                168600.0,
+                274400.0
+              ]
+            },
+            {
+              "feature": "mem_rss",
+              "share": 0.091,
+              "direction": "up",
+              "observed": 1.977,
+              "expected": 0.01015,
+              "unit": "MiB/step",
+              "normal": [
+                -0.2105,
+                0.2352
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 158.6667,
+            "p95_ms": 300.3653,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 4.8595,
+            "p95_ms_normal": 1.097,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": [
+            {
+              "count": 7035,
+              "level": "error",
+              "example": "Failed to upload shortened urls from MongoDB",
+              "named": [
+                "url-shorten-mongodb"
+              ]
+            },
+            {
+              "count": 4889,
+              "level": "error",
+              "example": "MongoDB error: No suitable servers found: `serverSelectionTimeoutMS` expired: [Server closed connection. calling ismaster on 'url-shorten-mongodb:27017']",
+              "named": [
+                "url-shorten-mongodb"
+              ]
+            },
+            {
+              "count": 1146,
+              "level": "error",
+              "example": "MongoDB error: No suitable servers found: `serverSelectionTimeoutMS` expired: [connection closed calling ismaster on 'url-shorten-mongodb:27017']",
+              "named": [
+                "url-shorten-mongodb"
+              ]
+            }
+          ]
+        },
+        "url-shorten-mongodb": {
+          "kind": "Database",
+          "description": null,
+          "why": [
+            "Orcrist #3",
+            "new error lines",
+            "named in the new error lines of url-shorten-service"
+          ],
+          "rank": 3,
+          "degree": 23.54,
+          "in_alarm": true,
+          "since": 1798100220.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "net_p50_ms",
+              "share": 0.38,
+              "direction": "up",
+              "observed": 212.5,
+              "expected": 0.4723,
+              "unit": "ms",
+              "normal": [
+                0.1951,
+                0.8137
+              ]
+            },
+            {
+              "feature": "net_p95_ms",
+              "share": 0.352,
+              "direction": "up",
+              "observed": 199.3,
+              "expected": 0.6662,
+              "unit": "ms",
+              "normal": [
+                0.3501,
+                1.056
+              ]
+            },
+            {
+              "feature": "rx_bytes",
+              "share": 0.079,
+              "direction": "down",
+              "observed": 1155.0,
+              "expected": 11530.0,
+              "unit": "B/s",
+              "normal": [
+                7036.0,
+                18900.0
+              ]
+            }
+          ],
+          "spans": null,
+          "tags_errors": false,
+          "logs": [
+            {
+              "count": 1,
+              "level": "warning",
+              "example": "Access control is not enabled for the database. Read and write access to data and configuration is unrestricted",
+              "named": []
+            },
+            {
+              "count": 1,
+              "level": "warning",
+              "example": "No TransportLayer configured during NetworkInterface startup",
+              "named": []
+            },
+            {
+              "count": 1,
+              "level": "warning",
+              "example": "No client certificate validation can be performed since no CA file has been provided. Please specify an sslCAFile parameter",
+              "named": []
+            }
+          ]
+        },
+        "compose-post-service": {
+          "kind": "Service",
+          "description": "Builds a new post from its parts, stores it and adds it to the timelines.",
+          "why": [
+            "neighbour of text-service",
+            "new error lines"
+          ],
+          "rank": 7,
+          "degree": 7.18,
+          "in_alarm": true,
+          "since": 1798100220.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "threads",
+              "share": 0.406,
+              "direction": "up",
+              "observed": 175.5,
+              "expected": 45.32,
+              "unit": "threads",
+              "normal": [
+                36.28,
+                56.55
+              ]
+            },
+            {
+              "feature": "mem_rss",
+              "share": 0.352,
+              "direction": "up",
+              "observed": 2.602,
+              "expected": 0.0294,
+              "unit": "MiB/step",
+              "normal": [
+                -0.1894,
+                0.2604
+              ]
+            },
+            {
+              "feature": "mem_working_set",
+              "share": 0.072,
+              "direction": "up",
+              "observed": 5.336,
+              "expected": 0.02749,
+              "unit": "MiB/step",
+              "normal": [
+                -0.8827,
+                0.9876
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 158.6667,
+            "p95_ms": 302.9475,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 4.8595,
+            "p95_ms_normal": 7.17,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": [
+            {
+              "count": 7036,
+              "level": "error",
+              "example": "Failed to send compose-text to text-service",
+              "named": [
+                "text-service"
+              ]
+            }
+          ]
+        },
+        "user-mention-service": {
+          "kind": "Service",
+          "description": "Turns the @usernames in a post into user ids, reading the user cache and, for names not cached, the user database.",
+          "why": [
+            "neighbour of text-service"
+          ],
+          "rank": 20,
+          "degree": 0.11,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": {
+            "rps": 158.6667,
+            "p95_ms": 0.4452,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 4.8595,
+            "p95_ms_normal": 0.663,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "url-shorten-memcached": {
+          "kind": "Cache",
+          "description": null,
+          "why": [
+            "neighbour of url-shorten-service"
+          ],
+          "rank": 25,
+          "degree": 0.01,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        }
+      },
+      "edges": [
+        {
+          "caller": "compose-post-service",
+          "callee": "text-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.848,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.378
+          }
+        },
+        {
+          "caller": "text-service",
+          "callee": "user-mention-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.134,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.288
+          }
+        },
+        {
+          "caller": "text-service",
+          "callee": "url-shorten-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.8535,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.346
+          }
+        },
+        {
+          "caller": "url-shorten-service",
+          "callee": "url-shorten-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 299.396,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.51
+          }
+        },
+        {
+          "caller": "url-shorten-service",
+          "callee": "url-shorten-memcached",
+          "relation": "USES",
+          "calls": null
+        }
+      ],
+      "all_calls": [
+        {
+          "caller": "nginx-thrift",
+          "callee": "compose-post-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.321,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.562
+          }
+        },
+        {
+          "caller": "nginx-thrift",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 3.3461,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.8435
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.145,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.309
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.248
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.261
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "text-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.848,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.378
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "media-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.147,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.312
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "unique-id-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.142,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.294
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.262
+          }
+        },
+        {
+          "caller": "text-service",
+          "callee": "user-mention-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.134,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.288
+          }
+        },
+        {
+          "caller": "text-service",
+          "callee": "url-shorten-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.8535,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.346
+          }
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "social-graph-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.227
+          }
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "home-timeline-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 8.2056,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.32
+          }
+        },
+        {
+          "caller": "post-storage-service",
+          "callee": "post-storage-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 5.6322,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.44
+          }
+        },
+        {
+          "caller": "post-storage-service",
+          "callee": "post-storage-memcached",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 1.7433,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.493
+          }
+        },
+        {
+          "caller": "social-graph-service",
+          "callee": "social-graph-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.254
+          }
+        },
+        {
+          "caller": "url-shorten-service",
+          "callee": "url-shorten-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 299.396,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.51
+          }
+        },
+        {
+          "caller": "user-timeline-service",
+          "callee": "user-timeline-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 6.5134,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.4695
+          }
+        },
+        {
+          "caller": "user-timeline-service",
+          "callee": "user-timeline-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 7.3052,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.236
+          }
+        },
+        {
+          "caller": "user-mention-service",
+          "callee": "user-memcached",
+          "relation": "USES",
+          "calls": {
+            "rps": 158.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.2385,
+            "rps_normal": 4.8595,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.443
+          }
+        }
+      ]
+    },
+    "text": "SNAPSHOT 08:17:30 UTC | detector: in alarm since 08:17:00\nValues below: the last 30 s (08:17:00-08:17:30) against normal (08:11:39-08:16:00)\nDegree: a service's anomaly score divided by its alarm threshold, set on healthy runs (above 1: in alarm). It tells how abnormal the service is, not that it is the cause\nIMPACT at nginx-thrift: failed requests 0.0% (normal 0.0%), p95 304 ms (normal 8.62 ms), requests over 1 s 0.0% (normal 0.0%), 159 req/s (before 9.86 req/s). Traffic below is against normal, the change of this load taken out\n\ntext-service [service; Orcrist #1; named in the new error lines of compose-post-service; new error lines]\n  Processes the text of a new post: resolves its @mentions and shortens its URLs.\n  detector: degree 50.1 (in alarm since 08:17:00)\n    threads 87 threads (expected 5.54, normal 4.28-7.09) up, 63% of the score\n    rx_packets 1904 pkt/s (expected 551, normal 445-683) up, 14% of the score\n    tx_packets 1934 pkt/s (expected 584, normal 474-721) up, 13% of the score\n  requests: traffic 2.0x, p95 302 ms (normal 2.09 ms), errors not tagged in its spans\n  new error line x7036: Failed to upload urls to url-shorten-service\n  new error line x7035: Failed to get shortened urls from url-shorten-service\n\nurl-shorten-service [service; Orcrist #2; named in the new error lines of text-service; new error lines]\n  Shortens the URLs in a post.\n  detector: degree 28 (in alarm since 08:17:00)\n    threads 98 threads (expected 5.94, normal 4.58-7.63) up, 55% of the score\n    tx_bytes 65570 B/s (expected 215100, normal 168600-274400) down, 11% of the score\n    mem_rss 1.98 MiB/step (expected 0.0101, normal -0.21-0.235) up, 9% of the score\n  requests: traffic 2.0x, p95 300 ms (normal 1.1 ms), errors not tagged in its spans\n  new error line x7035: Failed to upload shortened urls from MongoDB\n  new error line x4889: MongoDB error: No suitable servers found: `serverSelectionTimeoutMS` expired: [Server closed connection. calling ismaster on 'url-shorten-mongodb:27017']\n  new error line x1146: MongoDB error: No suitable servers found: `serverSelectionTimeoutMS` expired: [connection closed calling ismaster on 'url-shorten-mongodb:27017']\n\nurl-shorten-mongodb [database; Orcrist #3; new error lines; named in the new error lines of url-shorten-service]\n  detector: degree 23.5 (in alarm since 08:17:00)\n    net_p50_ms 212 ms (expected 0.472, normal 0.195-0.814) up, 38% of the score\n    net_p95_ms 199 ms (expected 0.666, normal 0.35-1.06) up, 35% of the score\n    rx_bytes 1155 B/s (expected 11530, normal 7036-18900) down, 8% of the score\n  requests: no spans of its own: see the calls it receives\n  new warning line x1: Access control is not enabled for the database. Read and write access to data and configuration is unrestricted\n  new warning line x1: No TransportLayer configured during NetworkInterface startup\n  new warning line x1: No client certificate validation can be performed since no CA file has been provided. Please specify an sslCAFile parameter\n\ncompose-post-service [service; neighbour of text-service; new error lines]\n  Builds a new post from its parts, stores it and adds it to the timelines.\n  detector: degree 7.18 (in alarm since 08:17:00)\n    threads 176 threads (expected 45.3, normal 36.3-56.5) up, 41% of the score\n    mem_rss 2.6 MiB/step (expected 0.0294, normal -0.189-0.26) up, 35% of the score\n    mem_working_set 5.34 MiB/step (expected 0.0275, normal -0.883-0.988) up, 7% of the score\n  requests: traffic 2.0x, p95 303 ms (normal 7.17 ms), errors not tagged in its spans\n  new error line x7036: Failed to send compose-text to text-service\n\nNO SIGNAL OF THEIR OWN\n- user-mention-service [service; neighbour of text-service] degree 0.11, traffic 2.0x, p95 0.445 ms (normal 0.663 ms), errors not tagged in its spans\n- url-shorten-memcached [cache; neighbour of url-shorten-service] degree 0.01, no spans of its own: see the calls it receives\n\nCALLS THAT MOVED (caller -> callee; a service uses a database or cache)\n- compose-post-service -> text-service: traffic 2.0x, failed 0%, unanswered 0%, time between them 0.848 ms (normal 0.378 ms)\n- text-service -> user-mention-service: traffic 2.0x, failed 0%, unanswered 0%, time between them 0.134 ms (normal 0.288 ms)\n- text-service -> url-shorten-service: traffic 2.0x, failed 0%, unanswered 0%, time between them 0.854 ms (normal 0.346 ms)\n- url-shorten-service uses url-shorten-mongodb: traffic 2.0x, failed 0%, unanswered 0%, whole call 299 ms (normal 0.51 ms)\n\nOTHER CALLS, as normal: url-shorten-service uses url-shorten-memcached (no calls seen)"
+  },
+  "triage_decision": {
+    "rationale": "There is a fault now: nginx-thrift p95 jumped from 8.62 ms normal to 304 ms, and a trace from the entry point shows the slow path spending almost all of its time waiting in url-shorten-service -> url-shorten-mongodb (url_mongo_insert_client ~299 ms). The snapshot also has explicit new error lines in text-service, url-shorten-service, and compose-post-service, and url-shorten-service logs MongoDB serverSelectionTimeoutMS / connection-closed errors. This is a latency fault rooted in the URL-shortening path, not a no-impact false alarm.",
+    "incident": true,
+    "confidence": "high",
+    "hypotheses": [
+      {
+        "service": "url-shorten-mongodb",
+        "status": "probable",
+        "claim": "url-shorten-service is waiting ~299 ms on url-shorten-mongodb versus 0.51 ms normal, and the database shows abnormal network latency (net_p50/net_p95 up) with much lower rx_bytes, matching the MongoDB connection/serverSelectionTimeout errors logged by url-shorten-service.",
+        "alternative": "url-shorten-service is retrying or misbehaving and making the database look slow, so the service rather than the database is the true origin.",
+        "suggested_tools": [
+          "get_logs",
+          "get_metrics_range",
+          "get_pods_from_service",
+          "kubectl_describe"
+        ],
+        "investigate_now": true
+      },
+      {
+        "service": "text-service",
+        "status": "to_investigate",
+        "claim": "text-service has new errors, but they are downstream failures to upload/get shortened URLs from url-shorten-service, alongside a p95 of 302 ms and 87 threads; it is likely a symptom on the post-processing path rather than the origin.",
+        "alternative": "text-service has its own bug or resource issue independent of url-shorten-service and url-shorten-mongodb.",
+        "suggested_tools": [
+          "get_traces",
+          "get_logs",
+          "get_metrics_range"
+        ],
+        "investigate_now": true
+      },
+      {
+        "service": "url-shorten-service",
+        "status": "to_investigate",
+        "claim": "url-shorten-service itself is erroring and slow, but its own logs point to MongoDB server-selection timeouts and its traces spend most time waiting on url-shorten-mongodb, so it is more likely the affected middle layer than the root cause.",
+        "alternative": "url-shorten-service has its own regression or overload, and url-shorten-mongodb is only a bystander.",
+        "suggested_tools": [
+          "get_traces",
+          "get_logs",
+          "get_metrics_range"
+        ],
+        "investigate_now": false
+      }
+    ],
+    "discarded": [
+      {
+        "service": "compose-post-service",
+        "reason": "Its errors are upstream symptoms from text-service ('Failed to send compose-text'), while the deeper traces and logs point farther down the chain to url-shorten-service / url-shorten-mongodb."
+      },
+      {
+        "service": "user-mention-service",
+        "reason": "It has no signal of its own and normal latency, so it is not implicated by the snapshot."
+      },
+      {
+        "service": "nginx-thrift",
+        "reason": "It is only the entry point showing the user-visible slowdown; the traces localize the delay inside the URL-shortening path."
+      }
+    ]
+  },
+  "auto_tasks_used": true,
+  "rca_tasks": [
+    {
+      "priority": 1,
+      "status": "completed",
+      "investigation_goal": "Explain what is happening to url-shorten-mongodb: is the fault in it, its own network included, or in another service? Lead: url-shorten-service is waiting ~299 ms on url-shorten-mongodb versus 0.51 ms normal, and the database shows abnormal network latency (net_p50/net_p95 up) with much lower rx_bytes, matching the MongoDB connection/serverSelectionTimeout errors logged by url-shorten-service.",
+      "target_resource": "url-shorten-mongodb",
+      "resource_type": "service",
+      "suggested_tools": [
+        "get_logs",
+        "get_metrics_range",
+        "get_pods_from_service",
+        "kubectl_describe"
+      ]
+    },
+    {
+      "priority": 2,
+      "status": "completed",
+      "investigation_goal": "Explain what is happening to text-service: is the fault in it, its own network included, or in another service? Lead: text-service has new errors, but they are downstream failures to upload/get shortened URLs from url-shorten-service, alongside a p95 of 302 ms and 87 threads; it is likely a symptom on the post-processing path rather than the origin.",
+      "target_resource": "text-service",
+      "resource_type": "service",
+      "suggested_tools": [
+        "get_traces",
+        "get_logs",
+        "get_metrics_range"
+      ]
+    },
+    {
+      "priority": 3,
+      "status": "in_progress",
+      "investigation_goal": "Explain what is happening to url-shorten-service: is the fault in it, its own network included, or in another service? Lead: url-shorten-service itself is erroring and slow, but its own logs point to MongoDB server-selection timeouts and its traces spend most time waiting on url-shorten-mongodb, so it is more likely the affected middle layer than the root cause.",
+      "target_resource": "url-shorten-service",
+      "resource_type": "service",
+      "suggested_tools": [
+        "get_traces",
+        "get_logs",
+        "get_metrics_range"
+      ]
+    }
+  ],
+  "rca_analyses_list": [
+    {
+      "verdict": "supported",
+      "points_to": null,
+      "evidence": [
+        "url-shorten-mongodb pod url-shorten-mongodb-76f98db4bb-48cq6 is Running and Ready 1/1 with 0 restarts (kubectl get pods from service).",
+        "url-shorten-mongodb logs show repeated 'Connection accepted' followed by 'Error receiving request from client... SSLHandshakeFailed: The server is configured to only allow SSL connections' and 'Connection ended' (get_logs, last ~8 min).",
+        "url-shorten-service logs contain repeated MongoDB errors: 'No suitable servers found: serverSelectionTimeoutMS expired: [Server closed connection. calling ismaster on url-shorten-mongodb:27017]' (detector snapshot).",
+        "url-shorten-service -> url-shorten-mongodb call takes 299 ms versus 0.51 ms normal, with 0% failed and 0% unanswered calls (detector snapshot).",
+        "url-shorten-mongodb metrics over the last 10 minutes show net_p50_ms ~212 ms and net_p95_ms ~199 ms versus expected 0.472/0.666 ms, while rx_bytes dropped to 1155 B/s versus expected 11530 B/s (get_metrics_range).",
+        "url-shorten-mongodb has no own spans; the only visible effect is on incoming calls to it, while the caller's other calls are not reported as abnormal in the snapshot (detector snapshot)."
+      ],
+      "diagnosis": "url-shorten-mongodb is failing the MongoDB connection setup/SSL handshake for incoming clients, so url-shorten-service waits about 299 ms on the database call and then logs serverSelectionTimeout/connection-closed errors.",
+      "reasoning": "The only degraded call is from url-shorten-service to url-shorten-mongodb, not its other dependencies, which points to the callee side or its own network. The database itself logs SSLHandshakeFailed during accepted connections, matching the caller's serverSelectionTimeout/closed-connection errors.",
+      "task": {
+        "priority": 1,
+        "status": "completed",
+        "investigation_goal": "Explain what is happening to url-shorten-mongodb: is the fault in it, its own network included, or in another service? Lead: url-shorten-service is waiting ~299 ms on url-shorten-mongodb versus 0.51 ms normal, and the database shows abnormal network latency (net_p50/net_p95 up) with much lower rx_bytes, matching the MongoDB connection/serverSelectionTimeout errors logged by url-shorten-service.",
+        "target_resource": "url-shorten-mongodb",
+        "resource_type": "service",
+        "suggested_tools": [
+          "get_logs",
+          "get_metrics_range",
+          "get_pods_from_service",
+          "kubectl_describe"
+        ]
+      },
+      "insights": [
+        "url-shorten-mongodb was running and ready with no restarts, so the pod was healthy at the Kubernetes level",
+        "MongoDB logs showed repeated accepted connections immediately ending with SSLHandshakeFailed errors stating the server only allows SSL connections",
+        "The degraded path was specifically url-shorten-service -> url-shorten-mongodb, where the MongoDB insert call was taking roughly 300 ms instead of normal low-latency behavior",
+        "The traces did not show broad failures across the service chain, which pointed to the MongoDB dependency rather than the rest of the application",
+        "Metrics did not indicate CPU, memory, or packet-drop saturation, so the incident was not explained by generic resource exhaustion",
+        "The most likely root cause was a client/server SSL configuration mismatch or handshake failure between url-shorten-service and url-shorten-mongodb"
+      ],
+      "steps_performed": [
+        "Checked the pod status for url-shorten-mongodb using get_pods_from_service",
+        "Checked recent logs for url-shorten-mongodb and its 10-minute metrics range using get_logs and get_metrics_range in parallel",
+        "Analyzed url-shorten-mongodb logs for connection and handshake failures",
+        "Analyzed url-shorten-mongodb metrics for signs of resource or network saturation",
+        "Checked recent traces for url-shorten-service using get_traces",
+        "Correlated url-shorten-service trace latency with the url_mongo_insert_client call to url-shorten-mongodb",
+        "Submitted the final verdict concluding a MongoDB SSL/connection-handshake issue"
+      ],
+      "tools_stats": {
+        "get_pods_from_service": 1,
+        "get_logs": 1,
+        "get_metrics_range": 1,
+        "get_traces": 1,
+        "submit_verdict": 1
+      },
+      "message_history": [
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_pods_from_service",
+              "args": {
+                "service_name": "url-shorten-mongodb"
+              },
+              "id": "call_ce45194e98ec4017a2bb944ca662b01c",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service_name\": \"url-shorten-mongodb\",\n  \"namespace\": \"test-social-network\",\n  \"pods\": [\n    {\n      \"pod_name\": \"url-shorten-mongodb-76f98db4bb-48cq6\",\n      \"pod_status\": \"Running\",\n      \"ready\": \"1/1\",\n      \"restarts\": 0\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_logs",
+              "args": {
+                "resource_name": "url-shorten-mongodb",
+                "resource_type": "service",
+                "minutes": 10,
+                "important": true
+              },
+              "id": "call_86f7f0349f694e92ba862a78a89f8a1f",
+              "type": "tool_call"
+            },
+            {
+              "name": "get_metrics_range",
+              "args": {
+                "resource_name": "url-shorten-mongodb",
+                "resource_type": "service",
+                "time_range_minutes": 10
+              },
+              "id": "call_d936cba831fe409aaad888f7d3e7993a",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "url-shorten-mongodb-76f98db4bb-48cq6, last 7.95 min: 841 important lines of 870, 9 different messages (count, first and last time UTC, first line):\n08:16:44 | {\"t\":{\"$date\":\"2026-12-24T08:16:44.719+00:00\"},\"s\":\"I\",  \"c\":\"STORAGE\",  \"id\":22297,   \"ctx\":\"initandlisten\",\"msg\":\"Using the XFS filesystem is strongly recommended with the WiredTiger storage engine. See http://dochub.mongodb.org/core/prodnotes-filesystem\",\"tags\":[\"startupWarnings\"]}\n08:16:45 | {\"t\":{\"$date\":\"2026-12-24T08:16:45.430+00:00\"},\"s\":\"W\",  \"c\":\"CONTROL\",  \"id\":22120,   \"ctx\":\"initandlisten\",\"msg\":\"Access control is not enabled for the database. Read and write access to data and configuration is unrestricted\",\"tags\":[\"startupWarnings\"]}\n08:16:45 | {\"t\":{\"$date\":\"2026-12-24T08:16:45.517+00:00\"},\"s\":\"I\",  \"c\":\"CONTROL\",  \"id\":20712,   \"ctx\":\"LogicalSessionCacheReap\",\"msg\":\"Sessions collection is not set up; waiting until next sessions reap interval\",\"attr\":{\"error\":\"NamespaceNotFound: config.system.sessions does not exist\"}}\n08:16:45 | {\"t\":{\"$date\":\"2026-12-24T08:16:45.518+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":23016,   \"ctx\":\"listener\",\"msg\":\"Waiting for connections\",\"attr\":{\"port\":27017,\"ssl\":\"on\"}}\nx278 08:16:46-08:19:06 | {\"t\":{\"$date\":\"2026-12-24T08:16:46.636+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":22943,   \"ctx\":\"listener\",\"msg\":\"Connection accepted\",\"attr\":{\"remote\":\"10.244.1.45:58524\",\"connectionId\":1,\"connectionCount\":1}}\nx279 08:16:46-08:19:06 | {\"t\":{\"$date\":\"2026-12-24T08:16:46.636+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":22988,   \"ctx\":\"conn1\",\"msg\":\"Error receiving request from client. Ending connection from remote\",\"attr\":{\"error\":{\"code\":141,\"codeName\":\"SSLHandshakeFailed\",\"errmsg\":\"The server is configured to only allow SSL connections\"},\"remote\":\"10.244.1.45:58524\",\"connectionId\":1}}\nx278 08:16:46-08:19:06 | {\"t\":{\"$date\":\"2026-12-24T08:16:46.636+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":22944,   \"ctx\":\"conn1\",\"msg\":\"Connection ended\",\"attr\":{\"remote\":\"10.244.1.45:58524\",\"connectionId\":1,\"connectionCount\":0}}\n08:18:26 | {\"t\":{\"$date\":\"2026-12-24T08:18:26.463+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":22943,   \"ctx\":\"listener\",\"msg\":\"Connection accepted\",\"attr\":{\"remote\":\"10.244.1.45:35960\",\"connectionId\":200,\"connectionCount\":1}}\n08:18:26 | {\"t\":{\"$date\":\"2026-12-24T08:18:26.464+00:00\"},\"s\":\"I\",  \"c\":\"NETWORK\",  \"id\":22944,   \"ctx\":\"conn200\",\"msg\":\"Connection ended\",\"attr\":{\"remote\":\"10.244.1.45:35960\",\"connectionId\":200,\"connectionCount\":0}}"
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service_name\": \"url-shorten-mongodb\",\n  \"pods\": [\n    {\n      \"pod\": \"url-shorten-mongodb-76f98db4bb-48cq6\",\n      \"first_point_utc\": \"08:14:22\",\n      \"last_point_utc\": \"08:19:06\",\n      \"step_s\": 71,\n      \"metrics\": {\n        \"cpu_cores\": [\n          null,\n          null,\n          null,\n          0.0092,\n          0.00408\n        ],\n        \"cpu_user_cores\": [\n          null,\n          null,\n          null,\n          0.00763,\n          0.00307\n        ],\n        \"cpu_system_cores\": [\n          null,\n          null,\n          null,\n          0.00157,\n          0.00101\n        ],\n        \"memory_working_set_mib\": [\n          null,\n          null,\n          null,\n          55.7,\n          56.5\n        ],\n        \"memory_rss_mib\": [\n          null,\n          null,\n          null,\n          53.7,\n          54.5\n        ],\n        \"threads\": [\n          null,\n          null,\n          null,\n          32.0,\n          32.0\n        ],\n        \"network_receive_kib_per_s\": [\n          null,\n          null,\n          null,\n          0.655,\n          1.14\n        ],\n        \"network_transmit_kib_per_s\": [\n          null,\n          null,\n          null,\n          0.318,\n          0.542\n        ],\n        \"network_receive_packets_per_s\": [\n          null,\n          null,\n          null,\n          3.63,\n          6.23\n        ],\n        \"network_transmit_packets_per_s\": [\n          null,\n          null,\n          null,\n          4.81,\n          8.21\n        ],\n        \"network_errors_and_drops_per_s\": [\n          null,\n          null,\n          null,\n          0.0,\n          0.0\n        ]\n      },\n      \"limits\": \"none set\"\n    }\n  ],\n  \"note\": \"Zero network errors and drops does not rule out a network fault: loss, delay and corruption on the path leave these counters at 0. Check the traces.\"\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_traces",
+              "args": {
+                "service_name": "url-shorten-service",
+                "only_errors": false,
+                "min_duration_ms": 200,
+                "minutes": 5
+              },
+              "id": "call_b0636a2b79d544ab929329c6042d11f7",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"url-shorten-service\",\n  \"window\": \"08:13:51-08:18:51 UTC (last 5.0 min)\",\n  \"filter\": \"a duration of at least 200 ms\",\n  \"traces_count\": 20,\n  \"groups\": [\n    {\n      \"traces\": \"20 of 20\",\n      \"newest_utc\": \"08:18:51\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time waiting for this call\",\n        \"service\": \"url-shorten-service\",\n        \"operation\": \"url_mongo_insert_client\",\n        \"duration_ms\": 299.7,\n        \"calls\": \"url-shorten-mongodb\"\n      },\n      \"latency_ms\": {\n        \"median\": 303.4,\n        \"max\": 304.5\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> user-service -> media-service -> unique-id-service -> text-service -> user-mention-service -> url-shorten-service\",\n      \"trace_ids\": [\n        \"899184417ff9ca0c\",\n        \"79172ab57d5f3fc1\",\n        \"8b5c155c343ca499\"\n      ]\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "submit_verdict",
+              "args": {
+                "evidence": [
+                  "url-shorten-mongodb pod url-shorten-mongodb-76f98db4bb-48cq6 is Running and Ready 1/1 with 0 restarts (kubectl get pods from service).",
+                  "url-shorten-mongodb logs show repeated 'Connection accepted' followed by 'Error receiving request from client... SSLHandshakeFailed: The server is configured to only allow SSL connections' and 'Connection ended' (get_logs, last ~8 min).",
+                  "url-shorten-service logs contain repeated MongoDB errors: 'No suitable servers found: serverSelectionTimeoutMS expired: [Server closed connection. calling ismaster on url-shorten-mongodb:27017]' (detector snapshot).",
+                  "url-shorten-service -> url-shorten-mongodb call takes 299 ms versus 0.51 ms normal, with 0% failed and 0% unanswered calls (detector snapshot).",
+                  "url-shorten-mongodb metrics over the last 10 minutes show net_p50_ms ~212 ms and net_p95_ms ~199 ms versus expected 0.472/0.666 ms, while rx_bytes dropped to 1155 B/s versus expected 11530 B/s (get_metrics_range).",
+                  "url-shorten-mongodb has no own spans; the only visible effect is on incoming calls to it, while the caller's other calls are not reported as abnormal in the snapshot (detector snapshot)."
+                ],
+                "diagnosis": "url-shorten-mongodb is failing the MongoDB connection setup/SSL handshake for incoming clients, so url-shorten-service waits about 299 ms on the database call and then logs serverSelectionTimeout/connection-closed errors.",
+                "reasoning": "The only degraded call is from url-shorten-service to url-shorten-mongodb, not its other dependencies, which points to the callee side or its own network. The database itself logs SSLHandshakeFailed during accepted connections, matching the caller's serverSelectionTimeout/closed-connection errors.",
+                "verdict": "supported",
+                "points_to": null
+              },
+              "id": "call_a0fb38c1b599435180393e23777a978a",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Verdict submitted successfully. Investigation complete."
+        }
+      ]
+    },
+    {
+      "verdict": "refuted",
+      "points_to": "url-shorten-service",
+      "evidence": [
+        "text-service: detector saw new errors 'Failed to upload urls to url-shorten-service' x7036 and 'Failed to get shortened urls from url-shorten-service' x7035, with p95 302 ms and 87 threads during 08:17:00-08:17:30 UTC.",
+        "compose-post-service -> text-service: traffic 2.0x, failed 0%, unanswered 0%, time between them 0.848 ms (normal 0.378 ms).",
+        "url-shorten-service: detector saw new error line 'Failed to upload shortened urls from MongoDB' x7035 and MongoDB errors 'No suitable servers found: serverSelectionTimeoutMS expired' x4889/x1146; p95 300 ms, 98 threads.",
+        "get_logs on url-shorten-service for the last 10 minutes showed repeated MongoDB connection failures starting 08:16:45 UTC, including 'MongoDB error: interrupted at shutdown', 'Failed to send \"isMaster\" command... socket error or timeout', and repeated 'No suitable servers found: serverSelectionTimeoutMS expired' messages."
+      ],
+      "diagnosis": "url-shorten-service is failing on its MongoDB dependency, causing repeated URL-shortening failures that text-service reports while processing posts.",
+      "reasoning": "text-service\u2019s caller link is normal and its errors name url-shorten-service; the deeper service shows direct MongoDB connection failures and matching error logs, which explains the downstream text-service errors better than a fault in text-service itself.",
+      "task": {
+        "priority": 2,
+        "status": "completed",
+        "investigation_goal": "Explain what is happening to text-service: is the fault in it, its own network included, or in another service? Lead: text-service has new errors, but they are downstream failures to upload/get shortened URLs from url-shorten-service, alongside a p95 of 302 ms and 87 threads; it is likely a symptom on the post-processing path rather than the origin.",
+        "target_resource": "text-service",
+        "resource_type": "service",
+        "suggested_tools": [
+          "get_traces",
+          "get_logs",
+          "get_metrics_range"
+        ]
+      },
+      "insights": [
+        "No direct error spans were found in either text-service or url-shorten-service traces; the failure was reported on callers instead of the services themselves",
+        "text-service was experiencing repeated failures to get/upload shortened URLs, indicating an upstream dependency issue rather than an internal text-service fault",
+        "url-shorten-service logs showed repeated MongoDB connection/selection failures starting around 08:16:45 UTC, including 'interrupted at shutdown', 'Failed to send isMaster command', and 'No suitable servers found: serverSelectionTimeoutMS expired'",
+        "The most likely root cause is a broken or unavailable MongoDB dependency behind url-shorten-service, which then propagated failures to text-service",
+        "The hypothesis that text-service itself was the root cause was refuted by the evidence; the dependency chain points to url-shorten-service -> MongoDB"
+      ],
+      "steps_performed": [
+        "Checked error traces for text-service using get_traces",
+        "Checked error traces for url-shorten-service using get_traces",
+        "Checked url-shorten-service logs using get_logs",
+        "Correlated caller-side text-service failures with url-shorten-service and MongoDB errors, then submitted the verdict"
+      ],
+      "tools_stats": {
+        "get_traces": 2,
+        "get_logs": 1,
+        "submit_verdict": 1
+      },
+      "message_history": [
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_traces",
+              "args": {
+                "service_name": "text-service",
+                "only_errors": true,
+                "min_duration_ms": null,
+                "minutes": 10
+              },
+              "id": "call_e5037bc7901c4b9dbafab9f6a4a4b6b7",
+              "type": "tool_call"
+            },
+            {
+              "name": "get_traces",
+              "args": {
+                "service_name": "url-shorten-service",
+                "only_errors": true,
+                "min_duration_ms": null,
+                "minutes": 10
+              },
+              "id": "call_cfb62dd182754316a739e6b44ecc5a87",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"text-service\",\n  \"info\": \"No trace where a span of 'text-service' has an error, in 08:11:09-08:18:30 UTC (last 7.4 min). The service does have other traces in this window. A failure can be marked only on the callers: search again without only_errors.\"\n}"
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"url-shorten-service\",\n  \"info\": \"No trace where a span of 'url-shorten-service' has an error, in 08:11:09-08:18:29 UTC (last 7.3 min). The service does have other traces in this window. A failure can be marked only on the callers: search again without only_errors.\"\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_logs",
+              "args": {
+                "resource_name": "url-shorten-service",
+                "resource_type": "service",
+                "minutes": 10,
+                "important": true
+              },
+              "id": "call_701d16ad5ce94c95bc96ce722ed1deae",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "url-shorten-service-7b4f9d6cfb-ccl5k, last 8.17 min: 49387 important lines of 49388, 8 different messages (count, first and last time UTC, first line):\nx2 08:16:45-08:16:45 | [2026-Dec-24 08:16:45.634705] <error>: (UrlShortenHandler.h:136:operator()) MongoDB error: interrupted at shutdown\nx24693 08:16:45-08:19:20 | [2026-Dec-24 08:16:45.634916] <error>: (UrlShortenHandler.h:159:ComposeUrls) Failed to upload shortened urls from MongoDB\n08:16:45 | 2026/12/24 08:16:45.0818: [ 4015]:  WARNING:       stream: Failed to buffer 36 bytes\n08:16:45 | [2026-Dec-24 08:16:45.818565] <error>: (UrlShortenHandler.h:136:operator()) MongoDB error: Failed to send \"isMaster\" command with database \"admin\": socket error or timeout\nx26 08:16:45-08:16:46 | [2026-Dec-24 08:16:45.954092] <error>: (UrlShortenHandler.h:136:operator()) MongoDB error: No suitable servers found: `serverSelectionTimeoutMS` expired\nx16717 08:16:46-08:19:20 | [2026-Dec-24 08:16:46.141092] <error>: (UrlShortenHandler.h:136:operator()) MongoDB error: No suitable servers found: `serverSelectionTimeoutMS` expired: [Server closed connection. calling ismaster on 'url-shorten-mongodb:27017']\nx3984 08:16:47-08:19:20 | [2026-Dec-24 08:16:47.150089] <error>: (UrlShortenHandler.h:136:operator()) MongoDB error: No suitable servers found: `serverSelectionTimeoutMS` expired: [unknown socket error calling ismaster on 'url-shorten-mongodb:27017']\nx3963 08:16:51-08:19:16 | [2026-Dec-24 08:16:51.158077] <error>: (UrlShortenHandler.h:136:operator()) MongoDB error: No suitable servers found: `serverSelectionTimeoutMS` expired: [connection closed calling ismaster on 'url-shorten-mongodb:27017']"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "submit_verdict",
+              "args": {
+                "evidence": [
+                  "text-service: detector saw new errors 'Failed to upload urls to url-shorten-service' x7036 and 'Failed to get shortened urls from url-shorten-service' x7035, with p95 302 ms and 87 threads during 08:17:00-08:17:30 UTC.",
+                  "compose-post-service -> text-service: traffic 2.0x, failed 0%, unanswered 0%, time between them 0.848 ms (normal 0.378 ms).",
+                  "url-shorten-service: detector saw new error line 'Failed to upload shortened urls from MongoDB' x7035 and MongoDB errors 'No suitable servers found: serverSelectionTimeoutMS expired' x4889/x1146; p95 300 ms, 98 threads.",
+                  "get_logs on url-shorten-service for the last 10 minutes showed repeated MongoDB connection failures starting 08:16:45 UTC, including 'MongoDB error: interrupted at shutdown', 'Failed to send \"isMaster\" command... socket error or timeout', and repeated 'No suitable servers found: serverSelectionTimeoutMS expired' messages."
+                ],
+                "diagnosis": "url-shorten-service is failing on its MongoDB dependency, causing repeated URL-shortening failures that text-service reports while processing posts.",
+                "reasoning": "text-service\u2019s caller link is normal and its errors name url-shorten-service; the deeper service shows direct MongoDB connection failures and matching error logs, which explains the downstream text-service errors better than a fault in text-service itself.",
+                "verdict": "refuted",
+                "points_to": "url-shorten-service"
+              },
+              "id": "call_f49bc734f155436a84948d973216b067",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Verdict submitted successfully. Investigation complete."
+        }
+      ]
+    },
+    {
+      "verdict": "refuted",
+      "points_to": "url-shorten-mongodb",
+      "evidence": [
+        "url-shorten-service traces over the last 8.2 minutes: 20 of 20 traces, with the main problem at operation url_mongo_insert_client, duration 299.2 ms, spending most time waiting for url-shorten-mongodb; trace medians 303.2 ms, max 306.1 ms (get_traces)",
+        "url-shorten-service logs contain repeated MongoDB errors: 'No suitable servers found: serverSelectionTimeoutMS expired: [Server closed connection. calling ismaster on url-shorten-mongodb:27017]' and 'Failed to send \"isMaster\" command... socket error or timeout' (get_logs, earlier investigators)",
+        "url-shorten-mongodb logs show repeated 'Connection accepted' followed by 'SSLHandshakeFailed: The server is configured to only allow SSL connections' and 'Connection ended' (get_logs, earlier investigators)",
+        "url-shorten-mongodb metrics over the last 10 minutes show net_p50_ms ~212 ms and net_p95_ms ~199 ms versus expected 0.472/0.666 ms, with rx_bytes down to 1155 B/s versus expected 11530 B/s (get_metrics_range, earlier investigators)",
+        "The snapshot shows url-shorten-service->url-shorten-mongodb calls at 299 ms versus 0.51 ms normal, with 0% failed and 0% unanswered calls; url-shorten-service's other dependency, url-shorten-memcached, had no calls seen (detector snapshot)"
+      ],
+      "diagnosis": "url-shorten-service is not failing in its own process; it is blocked waiting on url-shorten-mongodb. The MongoDB connection is timing out during server selection / ismaster, with connection closes and SSL handshake failures on the database side, which makes url-shorten-service's URL shortening calls slow and error-prone.",
+      "reasoning": "The slow time is concentrated in the call from url-shorten-service to url-shorten-mongodb, while the service's other calls are not abnormal. The database logs and network metrics point to the database side rejecting or closing connections, which explains the service's serverSelectionTimeout errors better than a fault inside url-shorten-service itself.",
+      "task": {
+        "priority": 3,
+        "status": "completed",
+        "investigation_goal": "Explain what is happening to url-shorten-service: is the fault in it, its own network included, or in another service? Lead: url-shorten-service itself is erroring and slow, but its own logs point to MongoDB server-selection timeouts and its traces spend most time waiting on url-shorten-mongodb, so it is more likely the affected middle layer than the root cause.",
+        "target_resource": "url-shorten-service",
+        "resource_type": "service",
+        "suggested_tools": [
+          "get_traces",
+          "get_logs",
+          "get_metrics_range"
+        ]
+      },
+      "insights": [
+        "The primary slowdown was not inside url-shorten-service; it was waiting on the MongoDB dependency during URL insert operations",
+        "MongoDB connection attempts were failing during server selection / isMaster negotiation, consistent with serverSelectionTimeout errors",
+        "Database logs showed SSL handshake failures and connection closures, indicating the backend was rejecting or dropping client connections",
+        "MongoDB network metrics were severely degraded, with latency far above expected and reduced rx throughput, supporting a database-side issue",
+        "The service\u2019s other dependency, url-shorten-memcached, did not appear to contribute to the incident",
+        "Overall evidence refuted an application-local failure and pointed to url-shorten-mongodb as the root cause"
+      ],
+      "steps_performed": [
+        "Checked url-shorten-service traces using get_traces",
+        "Analyzed trace timing to identify the latency hotspot in url_mongo_insert_client waiting on url-shorten-mongodb",
+        "Correlated trace findings with previously collected url-shorten-service logs showing MongoDB server selection and isMaster timeout errors",
+        "Correlated database-side logs showing repeated SSL handshake failures and connection drops on url-shorten-mongodb",
+        "Reviewed previously collected MongoDB metrics to confirm abnormal network latency and reduced traffic throughput",
+        "Compared dependency behavior to note that url-shorten-memcached showed no activity and the service itself had no failed or unanswered calls",
+        "Submitted a verdict attributing the incident to url-shorten-mongodb rather than url-shorten-service"
+      ],
+      "tools_stats": {
+        "get_traces": 1,
+        "submit_verdict": 1
+      },
+      "message_history": [
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_traces",
+              "args": {
+                "service_name": "url-shorten-service",
+                "only_errors": false,
+                "min_duration_ms": null,
+                "minutes": 10
+              },
+              "id": "call_08489b9dfa824c65ac953d16dd744016",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"url-shorten-service\",\n  \"window\": \"08:11:09-08:19:22 UTC (last 8.2 min)\",\n  \"filter\": \"none\",\n  \"traces_count\": 20,\n  \"groups\": [\n    {\n      \"traces\": \"20 of 20\",\n      \"newest_utc\": \"08:19:22\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time waiting for this call\",\n        \"service\": \"url-shorten-service\",\n        \"operation\": \"url_mongo_insert_client\",\n        \"duration_ms\": 299.2,\n        \"calls\": \"url-shorten-mongodb\"\n      },\n      \"latency_ms\": {\n        \"median\": 303.2,\n        \"max\": 306.1\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> user-service -> compose-post-service -> media-service -> unique-id-service -> text-service -> user-mention-service -> url-shorten-service\",\n      \"trace_ids\": [\n        \"24a54948b367208b\",\n        \"0ef8b4fe1d2b51da\",\n        \"04acffbd21354523\"\n      ]\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "submit_verdict",
+              "args": {
+                "evidence": [
+                  "url-shorten-service traces over the last 8.2 minutes: 20 of 20 traces, with the main problem at operation url_mongo_insert_client, duration 299.2 ms, spending most time waiting for url-shorten-mongodb; trace medians 303.2 ms, max 306.1 ms (get_traces)",
+                  "url-shorten-service logs contain repeated MongoDB errors: 'No suitable servers found: serverSelectionTimeoutMS expired: [Server closed connection. calling ismaster on url-shorten-mongodb:27017]' and 'Failed to send \"isMaster\" command... socket error or timeout' (get_logs, earlier investigators)",
+                  "url-shorten-mongodb logs show repeated 'Connection accepted' followed by 'SSLHandshakeFailed: The server is configured to only allow SSL connections' and 'Connection ended' (get_logs, earlier investigators)",
+                  "url-shorten-mongodb metrics over the last 10 minutes show net_p50_ms ~212 ms and net_p95_ms ~199 ms versus expected 0.472/0.666 ms, with rx_bytes down to 1155 B/s versus expected 11530 B/s (get_metrics_range, earlier investigators)",
+                  "The snapshot shows url-shorten-service->url-shorten-mongodb calls at 299 ms versus 0.51 ms normal, with 0% failed and 0% unanswered calls; url-shorten-service's other dependency, url-shorten-memcached, had no calls seen (detector snapshot)"
+                ],
+                "diagnosis": "url-shorten-service is not failing in its own process; it is blocked waiting on url-shorten-mongodb. The MongoDB connection is timing out during server selection / ismaster, with connection closes and SSL handshake failures on the database side, which makes url-shorten-service's URL shortening calls slow and error-prone.",
+                "reasoning": "The slow time is concentrated in the call from url-shorten-service to url-shorten-mongodb, while the service's other calls are not abnormal. The database logs and network metrics point to the database side rejecting or closing connections, which explains the service's serverSelectionTimeout errors better than a fault inside url-shorten-service itself.",
+                "verdict": "refuted",
+                "points_to": "url-shorten-mongodb"
+              },
+              "id": "call_480d1778b6634e749cf2d064c38086a2",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Verdict submitted successfully. Investigation complete."
+        }
+      ]
+    }
+  ],
+  "tasks_to_be_executed": [],
+  "final_report": {
+    "root_cause": "url-shorten-mongodb was rejecting client connections during MongoDB handshake because it only allowed SSL connections, while the observed client side was failing with serverSelectionTimeout / ismaster connection-closed errors. This made url-shorten-service spend about 299 ms waiting on the database call instead of the normal 0.51 ms, which in turn caused text-service to log failures to upload/get shortened URLs and compose-post-service to fail sending compose-text downstream. The database pod was Running and Ready, so the issue was not pod liveness but a protocol/configuration mismatch on the database connection path. The exact trigger for this change is not proven from the snapshot; the best fit is an SSL configuration or certificate/transport change on the MongoDB side.",
+    "affected_resources": [
+      "url-shorten-mongodb",
+      "url-shorten-service",
+      "text-service",
+      "compose-post-service",
+      "nginx-thrift"
+    ],
+    "evidence_summary": "The url-shorten-mongodb investigator supported the database as the fault domain: the pod was healthy at Kubernetes level, but its logs showed repeated Connection accepted entries immediately followed by SSLHandshakeFailed errors stating the server only allows SSL connections, and its metrics showed severe network latency inflation (net_p50_ms ~212 ms, net_p95_ms ~199 ms) with reduced rx throughput. url-shorten-service traces concentrated almost all latency in url_mongo_insert_client waiting on url-shorten-mongodb, and its logs repeatedly reported No suitable servers found / serverSelectionTimeoutMS expired and ismaster socket errors. The text-service investigator refuted text-service as root cause and showed its errors were downstream calls to url-shorten-service while its caller link was normal. The url-shorten-service investigator likewise refuted that service as root cause and pointed to url-shorten-mongodb. The snapshot also showed user-visible latency at nginx-thrift and error lines in compose-post-service and text-service, consistent with a downstream dependency fault rather than a false alarm.",
+    "investigation_summary": "The investigation started from the entry-point slowdown and the detector\u2019s error lines in compose-post-service, text-service, url-shorten-service, and url-shorten-mongodb. The first worker examined url-shorten-mongodb and found healthy pod status but repeated SSL handshake failures and abnormal network latency, indicating the database was rejecting or dropping client connections. The second worker checked text-service and found its failures were only upstream symptoms from url-shorten-service. The third worker inspected url-shorten-service traces and logs, confirming that the latency hotspot was the MongoDB insert call and that the service was timing out during MongoDB server selection rather than failing internally. The contradiction that text-service pointed to url-shorten-service while url-shorten-service pointed to url-shorten-mongodb was resolved by the database-side logs and metrics, which aligned with the slow call path and supported url-shorten-mongodb as the root cause.",
+    "detection": true,
+    "localization": [
+      "url-shorten-mongodb"
+    ]
+  },
+  "prompts_config": {},
+  "langsmith_run_id": "1d372efb-b90b-4cad-9d65-2cc3d98be07c",
+  "experiment_name": "Q - Hypothesis Orcrist P2 B7 - Social Network - MongoDB url-shorten TLS requirement (test_auth_miss_mongoDB_social_network__r2_attempt-1)",
+  "agent_id": "Q",
+  "agent_configuration_name": "Q - Hypothesis Orcrist P2 B7",
+  "stats": {
+    "run_id": "1d372efb-b90b-4cad-9d65-2cc3d98be07c",
+    "experiment_name": "Q - Hypothesis Orcrist P2 B7 - Social Network - MongoDB url-shorten TLS requirement (test_auth_miss_mongoDB_social_network__r2_a",
+    "status": "success",
+    "execution_time_seconds": 117.792711,
+    "total_tokens": 81581,
+    "total_cost": 0.060732,
+    "langsmith_url": "https://smith.langchain.com/o/c6e347a7-d8e4-4610-b18c-5a37e9448bb6/projects/p/9d66e647-0a32-4360-8198-97ce7fda45ac/r/1d372efb-b90b-4cad-9d65-2cc3d98be07c?trace_id=1d372efb-b90b-4cad-9d65-2cc3d98be07c&start_time=2026-12-24T08:18:11.999416",
+    "agent_stats": {
+      "supervisor_agent": {
+        "total_tokens": 6945,
+        "input_tokens": 6128,
+        "output_tokens": 817,
+        "cost": 0.0036765,
+        "runs_count": 2,
+        "execution_time_seconds": 4.685306,
+        "models": [
+          "gpt-5.4-mini"
+        ]
+      },
+      "rca_agent": {
+        "total_tokens": 60267,
+        "input_tokens": 52320,
+        "output_tokens": 7947,
+        "cost": 0.0357615,
+        "runs_count": 3,
+        "execution_time_seconds": 121.49322500000001,
+        "models": [
+          "gpt-5.4-mini"
+        ]
+      },
+      "schedule_rca_tasks": {
+        "total_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+        "runs_count": 2,
+        "execution_time_seconds": 0.007937,
+        "models": []
+      },
+      "planner_agent": {
+        "total_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+        "runs_count": 1,
+        "execution_time_seconds": 0.00423,
+        "models": []
+      },
+      "triage_agent": {
+        "total_tokens": 14369,
+        "input_tokens": 9637,
+        "output_tokens": 4732,
+        "cost": 0.021294,
+        "runs_count": 1,
+        "execution_time_seconds": 37.864087,
+        "models": [
+          "gpt-5.4-mini"
+        ]
+      }
+    }
+  },
+  "testbed": {
+    "application_name": [
+      "Social Network"
+    ],
+    "fault_name": "MongoDB url-shorten TLS requirement",
+    "target_namespace": "test-social-network",
+    "trace_service_starting_point": "nginx-thrift",
+    "rca_tasks_per_iteration": "2",
+    "max_tool_calls": "7",
+    "triage_max_tool_calls": "3"
+  },
+  "jaeger_start_us": null,
+  "evaluation": {
+    "detection": true,
+    "localization": true,
+    "localization_any": true,
+    "localization_legacy": true,
+    "blamed_harness": false,
+    "rca_score": 5,
+    "rca_motivation": "Agent correctly identifies url-shorten-mongodb as the component, describes that it is only allowing SSL/TLS connections causing the client handshake/serverSelectionTimeout failures, and attributes it to an SSL/cert/transport configuration change on MongoDB side. This matches the ground truth that enforcing MongoDB TLS broke the existing client connection; missing only minor detail about requireTLS vs previous state, so it aligns very closely with the injected cause."
+  }
+}
