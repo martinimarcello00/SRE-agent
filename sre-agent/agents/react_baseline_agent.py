@@ -1,6 +1,6 @@
 """Single-agent ReAct baseline: one agent with every MCP tool (datagraph included), no triage/planner/supervisor."""
 import os
-from typing import Annotated, List, Optional, TypedDict
+from typing import Annotated, List, NotRequired, Optional, TypedDict
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool, InjectedToolCallId
@@ -30,6 +30,7 @@ class ReactBaselineState(TypedDict):
     rca_analyses_list: list[dict]
     final_report: dict
     prompts_config: dict[str, str]
+    info_graph: NotRequired[dict]  # S (evidence "orcrist"): the detector's snapshot at the alarm, the information graph Q's triage-verifier reads
 
 
 @tool
@@ -104,7 +105,7 @@ Do NOT make any more tool calls. Submit your report immediately.
         investigation_budget=max_tool_calls,
         tool_calls_count=count,
         budget_status=budget_status,
-    ))
+    ) + (f"\n## Anomaly detector\n{state['info_graph']['text']}\n" if state.get("info_graph") else ""))
 
     llm = GPT5_MINI.bind_tools(tools_with_completion, parallel_tool_calls=True)
     return {"messages": [llm.invoke([system_message, human_message] + state["messages"])]}

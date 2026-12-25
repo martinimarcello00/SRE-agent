@@ -276,7 +276,7 @@ assert without[-1][1] == prompts.SUPERVISOR_SYSTEM_PROMPT and without[2][1] == p
 
 # --- what cannot run fails before any agent starts
 for bad, env in (({"evidence": "orcrist"}, ()), ({"architecture": "hypothesis"}, ()), ({"architecture": None}, ("ANOMALY_SNAPSHOT",)), ({"evidence": "rules"}, ()),
-                 ({"architecture": "hypothesis", "evidence": "none"}, ()), ({"architecture": "react_baseline", "evidence": "orcrist"}, ("ANOMALY_SNAPSHOT", "ANOMALY_LATEST")),
+                 ({"architecture": "hypothesis", "evidence": "none"}, ()), ({"architecture": "react_baseline", "evidence": "orcrist"}, ("ANOMALY_LATEST",)),
                  ({"evidence": "tool"}, ()), ({"evidence": "tool"}, ("ANOMALY_SNAPSHOT", "ANOMALY_LATEST")), ({"evidence": "orcrist"}, ("ANOMALY_SNAPSHOT",)),
                  ({"architecture": "hypothesis", "evidence": "tool"}, ("ANOMALY_LATEST",)), ({"architecture": None}, ("ANOMALY_LATEST",))):
     for key in ("ANOMALY_SNAPSHOT", "ANOMALY_LATEST"):
@@ -298,11 +298,24 @@ try:
 except ValueError as error:
     assert "own process" in str(error), error
 
-# --- the configurations: only the arms with the detector have evidence, Q has F's budgets, M + Orcrist has M's
+# --- S: M's agent with the snapshot in its first message; without an alarm it stops there, no fault and no LLM called, as Q
+os.environ["ANOMALY_SNAPSHOT"], os.environ["ANOMALY_LATEST"] = str(folder / "snapshot.json"), str(folder / "latest.json")
+react = importlib.import_module("agents.react_baseline_agent")
+react.GPT5_MINI = llm = FakeLLM(lambda names, messages: ("submit_final_report", report))
+result = run(llm, architecture="react_baseline")
+assert result["final_report"]["localization"] == ["geo"] and result["info_graph"]["text"] == snapshot["text"] and len(llm.seen) == 1
+assert llm.seen[0][1].endswith(prompts.DETECTOR_TOOL_LINE) and llm.seen[0][2].endswith("\n## Anomaly detector\nSNAPSHOT TEXT {with braces}\n")
+(folder / "snapshot.json").write_text(json.dumps({**snapshot, "graph": {**graph, "alarm": False}}))
+react.GPT5_MINI = llm = FakeLLM()
+fr = run(llm, architecture="react_baseline")["final_report"]
+assert llm.seen == [] and (fr["detection"], fr["root_cause"]) == (False, launch_experiment.NO_ALARM)
+(folder / "snapshot.json").write_text(json.dumps(snapshot))
+
+# --- the configurations: only the arms with the detector have evidence, Q has F's budgets, M + Orcrist and S have M's
 configs = {p.name: json.loads(p.read_text()) for p in Path("experiments_runner/agent-configurations").glob("*.json")}
-assert {n for n, c in configs.items() if "evidence" in c} == {"hypothesis-orcrist-p2-b7.json", "react-tool-free-planning-orcrist-p2-b7.json", "react-baseline-orcrist-b14.json"}
-m, mo = configs["react-baseline-b14.json"], configs["react-baseline-orcrist-b14.json"]
-assert all(m[k] == mo[k] for k in ("architecture", "MAX_TOOL_CALLS", "prompts_config")) and mo["evidence"] == "tool"
+assert {n for n, c in configs.items() if "evidence" in c} == {"hypothesis-orcrist-p2-b7.json", "react-tool-free-planning-orcrist-p2-b7.json", "react-baseline-orcrist-b14.json", "react-baseline-snapshot-b14.json"}
+m, mo, s = configs["react-baseline-b14.json"], configs["react-baseline-orcrist-b14.json"], configs["react-baseline-snapshot-b14.json"]
+assert all(m[k] == mo[k] == s[k] for k in ("architecture", "MAX_TOOL_CALLS", "prompts_config")) and (mo["evidence"], s["evidence"]) == ("tool", "orcrist")
 assert len({c["id"] for c in configs.values()}) == len(configs)
 f, q, fo = (configs[n] for n in ("react-tool-free-planning-p2-b7.json", "hypothesis-orcrist-p2-b7.json", "react-tool-free-planning-orcrist-p2-b7.json"))
 assert all(f[k] == q[k] == fo[k] for k in ("MAX_TOOL_CALLS", "RCA_TASKS_PER_ITERATION")) and fo["prompts_config"] == f["prompts_config"] and fo["evidence"] == "tool"

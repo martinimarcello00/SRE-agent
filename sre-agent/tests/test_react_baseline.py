@@ -83,4 +83,11 @@ run()
 del os.environ["ANOMALY_LATEST"]
 run()
 assert systems == [module.REACT_BASELINE_SYSTEM_PROMPT + module.DETECTOR_TOOL_LINE, module.REACT_BASELINE_SYSTEM_PROMPT]
+
+# S: the snapshot's text closes the first message, at every step; without it the message is M's
+humans = []
+llm.invoke = lambda msgs: (humans.append(msgs[1].content), call("submit_final_report", REPORT, 1))[1]
+asyncio.run(react_baseline_graph.ainvoke({**state, "info_graph": {"text": "SNAPSHOT {braces}"}}))
+run()
+assert humans[0] == humans[1] + "\n## Anomaly detector\nSNAPSHOT {braces}\n"
 print("ok")
