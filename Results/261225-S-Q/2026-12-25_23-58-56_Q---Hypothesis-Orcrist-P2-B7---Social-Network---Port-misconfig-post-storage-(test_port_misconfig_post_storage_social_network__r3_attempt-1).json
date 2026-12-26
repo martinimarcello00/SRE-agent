@@ -1,0 +1,2195 @@
+{
+  "architecture": "hypothesis",
+  "app_name": "Social Network",
+  "app_summary": "A social network with unidirectional follow relationships, implemented with loosely-coupled microservices, communicating with each other via Thrift RPCs. Supported Operations: Create text post (optional media: image, video, shortened URL, user tag), Read post, Read entire user timeline, Receive recommendations on which users to follow, Search database for user or post, Register/Login using user credentials, Follow/Unfollow user",
+  "target_namespace": "test-social-network",
+  "trace_service_starting_point": "nginx-thrift",
+  "problematic_pods": {},
+  "slow_traces": {},
+  "problematic_metrics": {},
+  "problematic_traces": {},
+  "symptoms": [],
+  "triage_analysis": {
+    "tools_stats": {
+      "get_traces": 1,
+      "submit_triage": 1
+    },
+    "message_history": [
+      {
+        "type": "AIMessage",
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "get_traces",
+            "args": {
+              "service_name": "nginx-thrift",
+              "only_errors": true,
+              "min_duration_ms": null,
+              "minutes": 5
+            },
+            "id": "call_3de334805bc54545b2500d88676215e9",
+            "type": "tool_call"
+          }
+        ]
+      },
+      {
+        "type": "ToolMessage",
+        "content": "{\n  \"service\": \"nginx-thrift\",\n  \"window\": \"23:51:43-23:56:43 UTC (last 5.0 min)\",\n  \"filter\": \"an error\",\n  \"traces_count\": 20,\n  \"groups\": [\n    {\n      \"traces\": \"18 of 20\",\n      \"newest_utc\": \"23:56:43\",\n      \"has_error\": true,\n      \"look_at\": {\n        \"problem\": \"call without answer\",\n        \"service\": \"compose-post-service\",\n        \"operation\": \"store_post_client\",\n        \"duration_ms\": 0.6,\n        \"calls\": \"post-storage-service\",\n        \"reached_callee\": false\n      },\n      \"latency_ms\": {\n        \"median\": 4.6,\n        \"max\": 5.7\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> user-service -> text-service -> media-service -> unique-id-service -> text-service -> user-mention-service -> url-shorten-service -> compose-post-service\",\n      \"trace_ids\": [\n        \"28940a113f4f03b1\",\n        \"754bd62b8237ef41\",\n        \"26d259100ca4e5ef\"\n      ]\n    },\n    {\n      \"traces\": \"2 of 20\",\n      \"newest_utc\": \"23:56:42\",\n      \"has_error\": true,\n      \"look_at\": {\n        \"problem\": \"error inside the service\",\n        \"service\": \"nginx-thrift\",\n        \"operation\": \"/wrk2-api/post/compose\",\n        \"duration_ms\": 3.6,\n        \"status\": \"500\"\n      },\n      \"latency_ms\": {\n        \"median\": 4.1,\n        \"max\": 4.6\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> user-service -> compose-post-service -> media-service -> text-service -> unique-id-service -> text-service -> url-shorten-service -> user-mention-service -> url-shorten-service -> compose-post-service\",\n      \"trace_ids\": [\n        \"315405c627e8f98b\",\n        \"57d1e78f7f90548e\"\n      ]\n    }\n  ]\n}"
+      },
+      {
+        "type": "AIMessage",
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "submit_triage",
+            "args": {
+              "rationale": "There is a real incident now: nginx-thrift is returning 100% failed requests, and traces from the gateway show compose-post-service failing on store_post_client because post-storage-service never answered. The new error lines in compose-post-service explicitly say connect() to post-storage-service:9090 was refused, and post-storage-service itself shows no requests served / no spans. The downstream timeline services and post-storage-mongodb only show missing traffic consistent with that outage.",
+              "incident": true,
+              "confidence": "high",
+              "hypotheses": [
+                {
+                  "service": "post-storage-service",
+                  "status": "probable",
+                  "claim": "post-storage-service is not accepting connections: compose-post-service reports Connection refused to post-storage-service:9090, traces show the store_post_client call reached no callee, and post-storage-service has no requests served or spans.",
+                  "alternative": "If post-storage-mongodb is down, post-storage-service may be failing during startup or crashing, making the refusal appear at post-storage-service rather than the database.",
+                  "suggested_tools": [
+                    "get_pods_from_service",
+                    "kubectl_get",
+                    "kubectl_describe",
+                    "get_logs",
+                    "get_metrics",
+                    "get_traces"
+                  ],
+                  "investigate_now": true
+                },
+                {
+                  "service": "post-storage-mongodb",
+                  "status": "to_investigate",
+                  "claim": "post-storage-mongodb has no incoming calls and is in alarm, which could be the upstream problem if post-storage-service cannot start or is aborting because its database is unavailable.",
+                  "alternative": "post-storage-service itself may be down independently, with the database only quiet because nothing reaches it.",
+                  "suggested_tools": [
+                    "get_pods_from_service",
+                    "kubectl_get",
+                    "kubectl_describe",
+                    "get_logs",
+                    "get_metrics"
+                  ],
+                  "investigate_now": true
+                }
+              ],
+              "discarded": [
+                {
+                  "service": "nginx-thrift",
+                  "reason": "It is the entry point and is failing, but the traces and new error lines show it is propagating failures from compose-post-service rather than originating them."
+                },
+                {
+                  "service": "compose-post-service",
+                  "reason": "It has error lines and low threads, but the concrete failure is the refused connection to post-storage-service, so compose-post-service is more likely a symptom than the root cause."
+                },
+                {
+                  "service": "home-timeline-service",
+                  "reason": "It only shows missing traffic because compose-post-service stopped calling it; there is no direct failure evidence at this layer."
+                },
+                {
+                  "service": "user-timeline-service",
+                  "reason": "It only shows missing traffic because compose-post-service stopped calling it; there is no direct failure evidence at this layer."
+                },
+                {
+                  "service": "home-timeline-redis",
+                  "reason": "It has no own spans and only shows zero traffic as a downstream effect of the compose-post-service outage."
+                },
+                {
+                  "service": "post-storage-memcached",
+                  "reason": "It has no signal of its own and no traffic change pointing to it as a cause."
+                }
+              ]
+            },
+            "id": "call_a056e4e962e1414489e191724e2f09ae",
+            "type": "tool_call"
+          }
+        ]
+      },
+      {
+        "type": "ToolMessage",
+        "content": "Triage submitted successfully."
+      }
+    ]
+  },
+  "evidence": "orcrist",
+  "info_graph": {
+    "app": "social",
+    "ranking": [
+      {
+        "service": "nginx-thrift",
+        "rank": 1,
+        "degree": 175.54,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798242960.0,
+        "features": [
+          {
+            "feature": "net_p95_ms",
+            "share": 0.54,
+            "direction": "up",
+            "observed": 15840.0,
+            "expected": 0.7072,
+            "unit": "ms",
+            "normal": [
+              0.3618,
+              1.14
+            ]
+          },
+          {
+            "feature": "net_p50_ms",
+            "share": 0.456,
+            "direction": "up",
+            "observed": 6862.0,
+            "expected": 0.551,
+            "unit": "ms",
+            "normal": [
+              0.2392,
+              0.9411
+            ]
+          },
+          {
+            "feature": "cpu_user",
+            "share": 0.001,
+            "direction": "down",
+            "observed": 19.95,
+            "expected": 32.12,
+            "unit": "mC",
+            "normal": [
+              24.34,
+              42.29
+            ]
+          }
+        ]
+      },
+      {
+        "service": "post-storage-service",
+        "rank": 2,
+        "degree": 35.87,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798242960.0,
+        "features": [
+          {
+            "feature": "no_span_share",
+            "share": 0.572,
+            "direction": "up",
+            "observed": 100.0,
+            "expected": 0.0,
+            "unit": "%",
+            "normal": [
+              0.0,
+              0.2213
+            ]
+          },
+          {
+            "feature": "rps",
+            "share": 0.185,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 14.77,
+            "unit": "req/s",
+            "normal": [
+              10.1,
+              21.4
+            ]
+          },
+          {
+            "feature": "tx_bytes",
+            "share": 0.104,
+            "direction": "down",
+            "observed": 2575.0,
+            "expected": 19490.0,
+            "unit": "B/s",
+            "normal": [
+              11090.0,
+              34260.0
+            ]
+          }
+        ]
+      },
+      {
+        "service": "home-timeline-redis",
+        "rank": 3,
+        "degree": 16.55,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798242990.0,
+        "features": [
+          {
+            "feature": "tx_bytes",
+            "share": 0.455,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 2071.0,
+            "unit": "B/s",
+            "normal": [
+              1494.0,
+              2871.0
+            ]
+          },
+          {
+            "feature": "rx_bytes",
+            "share": 0.343,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 17540.0,
+            "unit": "B/s",
+            "normal": [
+              11080.0,
+              27760.0
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.098,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 14.96,
+            "unit": "pkt/s",
+            "normal": [
+              11.27,
+              19.77
+            ]
+          }
+        ]
+      },
+      {
+        "service": "social-graph-redis",
+        "rank": 4,
+        "degree": 10.08,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798242990.0,
+        "features": [
+          {
+            "feature": "tx_bytes",
+            "share": 0.483,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 1553.0,
+            "unit": "B/s",
+            "normal": [
+              1174.0,
+              2054.0
+            ]
+          },
+          {
+            "feature": "rx_bytes",
+            "share": 0.419,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 697.4,
+            "unit": "B/s",
+            "normal": [
+              548.7,
+              886.5
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.049,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 8.058,
+            "unit": "pkt/s",
+            "normal": [
+              6.042,
+              10.65
+            ]
+          }
+        ]
+      },
+      {
+        "service": "home-timeline-service",
+        "rank": 5,
+        "degree": 5.62,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798242990.0,
+        "features": [
+          {
+            "feature": "rx_bytes",
+            "share": 0.319,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 12570.0,
+            "unit": "B/s",
+            "normal": [
+              6598.0,
+              23960.0
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.209,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 38.27,
+            "unit": "pkt/s",
+            "normal": [
+              30.04,
+              48.69
+            ]
+          },
+          {
+            "feature": "tx_bytes",
+            "share": 0.161,
+            "direction": "down",
+            "observed": 970.7,
+            "expected": 33450.0,
+            "unit": "B/s",
+            "normal": [
+              24630.0,
+              45410.0
+            ]
+          }
+        ]
+      },
+      {
+        "service": "post-storage-mongodb",
+        "rank": 6,
+        "degree": 5.21,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798242990.0,
+        "features": [
+          {
+            "feature": "rx_bytes",
+            "share": 0.553,
+            "direction": "down",
+            "observed": 17.66,
+            "expected": 9389.0,
+            "unit": "B/s",
+            "normal": [
+              6561.0,
+              13430.0
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.184,
+            "direction": "down",
+            "observed": 0.1859,
+            "expected": 13.63,
+            "unit": "pkt/s",
+            "normal": [
+              10.85,
+              17.07
+            ]
+          },
+          {
+            "feature": "tx_packets",
+            "share": 0.159,
+            "direction": "down",
+            "observed": 0.09294,
+            "expected": 10.14,
+            "unit": "pkt/s",
+            "normal": [
+              7.934,
+              12.88
+            ]
+          }
+        ]
+      },
+      {
+        "service": "user-timeline-service",
+        "rank": 7,
+        "degree": 3.79,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798242990.0,
+        "features": [
+          {
+            "feature": "rx_packets",
+            "share": 0.416,
+            "direction": "down",
+            "observed": 0.08813,
+            "expected": 27.98,
+            "unit": "pkt/s",
+            "normal": [
+              21.59,
+              36.17
+            ]
+          },
+          {
+            "feature": "tx_packets",
+            "share": 0.266,
+            "direction": "down",
+            "observed": 1.5,
+            "expected": 34.53,
+            "unit": "pkt/s",
+            "normal": [
+              26.9,
+              44.23
+            ]
+          },
+          {
+            "feature": "rps",
+            "share": 0.136,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 5.66,
+            "unit": "req/s",
+            "normal": [
+              4.136,
+              7.638
+            ]
+          }
+        ]
+      },
+      {
+        "service": "user-timeline-mongodb",
+        "rank": 8,
+        "degree": 1.6,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798242990.0,
+        "features": [
+          {
+            "feature": "rx_bytes",
+            "share": 0.606,
+            "direction": "down",
+            "observed": 20.63,
+            "expected": 1439.0,
+            "unit": "B/s",
+            "normal": [
+              1028.0,
+              2013.0
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.176,
+            "direction": "down",
+            "observed": 0.2172,
+            "expected": 8.444,
+            "unit": "pkt/s",
+            "normal": [
+              6.37,
+              11.1
+            ]
+          },
+          {
+            "feature": "tx_packets",
+            "share": 0.111,
+            "direction": "down",
+            "observed": 0.1086,
+            "expected": 4.637,
+            "unit": "pkt/s",
+            "normal": [
+              3.548,
+              5.987
+            ]
+          }
+        ]
+      },
+      {
+        "service": "compose-post-service",
+        "rank": 9,
+        "degree": 1.55,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798242990.0,
+        "features": [
+          {
+            "feature": "threads",
+            "share": 0.903,
+            "direction": "down",
+            "observed": 2.0,
+            "expected": 37.77,
+            "unit": "threads",
+            "normal": [
+              30.61,
+              46.54
+            ]
+          },
+          {
+            "feature": "tx_bytes",
+            "share": 0.045,
+            "direction": "down",
+            "observed": 109000.0,
+            "expected": 192300.0,
+            "unit": "B/s",
+            "normal": [
+              156200.0,
+              236800.0
+            ]
+          },
+          {
+            "feature": "calls_per_request",
+            "share": 0.012,
+            "direction": "down",
+            "observed": 5.0,
+            "expected": 7.021,
+            "unit": "calls/req",
+            "normal": [
+              5.563,
+              8.802
+            ]
+          }
+        ]
+      },
+      {
+        "service": "media-frontend",
+        "rank": 10,
+        "degree": 1.0,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "social-graph-service",
+        "rank": 11,
+        "degree": 0.86,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-timeline-redis",
+        "rank": 12,
+        "degree": 0.63,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "unique-id-service",
+        "rank": 13,
+        "degree": 0.43,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-service",
+        "rank": 14,
+        "degree": 0.36,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "url-shorten-service",
+        "rank": 15,
+        "degree": 0.34,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "text-service",
+        "rank": 16,
+        "degree": 0.3,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-service",
+        "rank": 17,
+        "degree": 0.25,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "post-storage-memcached",
+        "rank": 18,
+        "degree": 0.21,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-mention-service",
+        "rank": 19,
+        "degree": 0.18,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-memcached",
+        "rank": 20,
+        "degree": 0.17,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-mongodb",
+        "rank": 21,
+        "degree": 0.11,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-mongodb",
+        "rank": 22,
+        "degree": 0.09,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "url-shorten-mongodb",
+        "rank": 23,
+        "degree": 0.08,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-memcached",
+        "rank": 24,
+        "degree": 0.07,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "social-graph-mongodb",
+        "rank": 25,
+        "degree": 0.06,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "url-shorten-memcached",
+        "rank": 26,
+        "degree": 0.05,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      }
+    ],
+    "graph": {
+      "t_alarm": 1798242960.0,
+      "t_snap": 1798242990.0,
+      "t_normal": [
+        1798242676.0,
+        1798242900.0
+      ],
+      "alarm": true,
+      "entry": "nginx-thrift",
+      "impact": {
+        "rps": 41.3333,
+        "p95_ms": 5.2538,
+        "slow": 0.0,
+        "errors": 1.0,
+        "failed": 1.0,
+        "rps_normal": 39.2708,
+        "p95_ms_normal": 7.102,
+        "slow_normal": 0.0,
+        "errors_normal": 0.0,
+        "failed_normal": 0.0
+      },
+      "origins": {
+        "post-storage-service": 1.0,
+        "nginx-thrift": 0.0668724279835391
+      },
+      "nodes": {
+        "nginx-thrift": {
+          "kind": "Service",
+          "description": "The gateway: takes the HTTP requests (compose a post, read the timelines, user actions) and calls the services that answer them.",
+          "why": [
+            "Orcrist #1",
+            "new error lines"
+          ],
+          "rank": 1,
+          "degree": 175.54,
+          "in_alarm": true,
+          "since": 1798242960.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "net_p95_ms",
+              "share": 0.54,
+              "direction": "up",
+              "observed": 15840.0,
+              "expected": 0.7072,
+              "unit": "ms",
+              "normal": [
+                0.3618,
+                1.14
+              ]
+            },
+            {
+              "feature": "net_p50_ms",
+              "share": 0.456,
+              "direction": "up",
+              "observed": 6862.0,
+              "expected": 0.551,
+              "unit": "ms",
+              "normal": [
+                0.2392,
+                0.9411
+              ]
+            },
+            {
+              "feature": "cpu_user",
+              "share": 0.001,
+              "direction": "down",
+              "observed": 19.95,
+              "expected": 32.12,
+              "unit": "mC",
+              "normal": [
+                24.34,
+                42.29
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 41.3333,
+            "p95_ms": 5.2538,
+            "slow": 0.0,
+            "errors": 1.0,
+            "failed": 1.0,
+            "rps_normal": 39.2708,
+            "p95_ms_normal": 7.102,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": true,
+          "logs": [
+            {
+              "count": 1610,
+              "level": "error",
+              "example": "ComposePost(): compost_post failure: connect() failed: Connection refused, client: 10.244.1.44, server: localhost, request: \"POST http://localhost:8080/wrk2-api/post/compose HTTP/1.1\", host: \"10.96.75",
+              "named": []
+            }
+          ]
+        },
+        "post-storage-service": {
+          "kind": "Service",
+          "description": "Stores posts and reads them back.",
+          "why": [
+            "Orcrist #2",
+            "100% of the failed requests start here",
+            "named in the new error lines of compose-post-service"
+          ],
+          "rank": 2,
+          "degree": 35.87,
+          "in_alarm": true,
+          "since": 1798242960.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "no_span_share",
+              "share": 0.572,
+              "direction": "up",
+              "observed": 100.0,
+              "expected": 0.0,
+              "unit": "%",
+              "normal": [
+                0.0,
+                0.2213
+              ]
+            },
+            {
+              "feature": "rps",
+              "share": 0.185,
+              "direction": "down",
+              "observed": 0.0,
+              "expected": 14.77,
+              "unit": "req/s",
+              "normal": [
+                10.1,
+                21.4
+              ]
+            },
+            {
+              "feature": "tx_bytes",
+              "share": 0.104,
+              "direction": "down",
+              "observed": 2575.0,
+              "expected": 19490.0,
+              "unit": "B/s",
+              "normal": [
+                11090.0,
+                34260.0
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 0.0,
+            "p95_ms": null,
+            "slow": null,
+            "errors": null,
+            "failed": null,
+            "rps_normal": 39.2708,
+            "p95_ms_normal": 0.5241,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "home-timeline-redis": {
+          "kind": "Cache",
+          "description": null,
+          "why": [
+            "Orcrist #3"
+          ],
+          "rank": 3,
+          "degree": 16.55,
+          "in_alarm": true,
+          "since": 1798242990.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "tx_bytes",
+              "share": 0.455,
+              "direction": "down",
+              "observed": 0.0,
+              "expected": 2071.0,
+              "unit": "B/s",
+              "normal": [
+                1494.0,
+                2871.0
+              ]
+            },
+            {
+              "feature": "rx_bytes",
+              "share": 0.343,
+              "direction": "down",
+              "observed": 0.0,
+              "expected": 17540.0,
+              "unit": "B/s",
+              "normal": [
+                11080.0,
+                27760.0
+              ]
+            },
+            {
+              "feature": "rx_packets",
+              "share": 0.098,
+              "direction": "down",
+              "observed": 0.0,
+              "expected": 14.96,
+              "unit": "pkt/s",
+              "normal": [
+                11.27,
+                19.77
+              ]
+            }
+          ],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        },
+        "home-timeline-service": {
+          "kind": "Service",
+          "description": "Keeps each user's home timeline: adds a new post to the followers' timelines and reads them back.",
+          "why": [
+            "neighbour of home-timeline-redis, nginx-thrift, post-storage-service"
+          ],
+          "rank": 5,
+          "degree": 5.62,
+          "in_alarm": true,
+          "since": 1798242990.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "rx_bytes",
+              "share": 0.319,
+              "direction": "down",
+              "observed": 0.0,
+              "expected": 12570.0,
+              "unit": "B/s",
+              "normal": [
+                6598.0,
+                23960.0
+              ]
+            },
+            {
+              "feature": "rx_packets",
+              "share": 0.209,
+              "direction": "down",
+              "observed": 0.0,
+              "expected": 38.27,
+              "unit": "pkt/s",
+              "normal": [
+                30.04,
+                48.69
+              ]
+            },
+            {
+              "feature": "tx_bytes",
+              "share": 0.161,
+              "direction": "down",
+              "observed": 970.7,
+              "expected": 33450.0,
+              "unit": "B/s",
+              "normal": [
+                24630.0,
+                45410.0
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 0.0,
+            "p95_ms": null,
+            "slow": null,
+            "errors": null,
+            "failed": null,
+            "rps_normal": 39.2708,
+            "p95_ms_normal": 1.412,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "compose-post-service": {
+          "kind": "Service",
+          "description": "Builds a new post from its parts, stores it and adds it to the timelines.",
+          "why": [
+            "neighbour of nginx-thrift, post-storage-service",
+            "new error lines"
+          ],
+          "rank": 9,
+          "degree": 1.55,
+          "in_alarm": true,
+          "since": 1798242990.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "threads",
+              "share": 0.903,
+              "direction": "down",
+              "observed": 2.0,
+              "expected": 37.77,
+              "unit": "threads",
+              "normal": [
+                30.61,
+                46.54
+              ]
+            },
+            {
+              "feature": "tx_bytes",
+              "share": 0.045,
+              "direction": "down",
+              "observed": 109000.0,
+              "expected": 192300.0,
+              "unit": "B/s",
+              "normal": [
+                156200.0,
+                236800.0
+              ]
+            },
+            {
+              "feature": "calls_per_request",
+              "share": 0.012,
+              "direction": "down",
+              "observed": 5.0,
+              "expected": 7.021,
+              "unit": "calls/req",
+              "normal": [
+                5.563,
+                8.802
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 41.3333,
+            "p95_ms": 3.4194,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 1.0,
+            "rps_normal": 39.2708,
+            "p95_ms_normal": 5.6934,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": [
+            {
+              "count": 1609,
+              "level": "error",
+              "example": "Failed to connect post-storage-client",
+              "named": []
+            },
+            {
+              "count": 1609,
+              "level": "error",
+              "example": "connect() <Host: post-storage-service Port: 9090>: Connection refused",
+              "named": [
+                "post-storage-service"
+              ]
+            },
+            {
+              "count": 1,
+              "level": "error",
+              "example": "Failed to connect post-storage-clientThrift: Fri Dec 25 23:56:06 2026 TSocket::open() connect() <Host: post-storage-service Port: 9090>: Connection refused",
+              "named": [
+                "post-storage-service"
+              ]
+            }
+          ]
+        },
+        "user-timeline-service": {
+          "kind": "Service",
+          "description": "Keeps the posts each user wrote: adds new ones and reads them back.",
+          "why": [
+            "neighbour of nginx-thrift, post-storage-service"
+          ],
+          "rank": 7,
+          "degree": 3.79,
+          "in_alarm": true,
+          "since": 1798242990.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "rx_packets",
+              "share": 0.416,
+              "direction": "down",
+              "observed": 0.08813,
+              "expected": 27.98,
+              "unit": "pkt/s",
+              "normal": [
+                21.59,
+                36.17
+              ]
+            },
+            {
+              "feature": "tx_packets",
+              "share": 0.266,
+              "direction": "down",
+              "observed": 1.5,
+              "expected": 34.53,
+              "unit": "pkt/s",
+              "normal": [
+                26.9,
+                44.23
+              ]
+            },
+            {
+              "feature": "rps",
+              "share": 0.136,
+              "direction": "down",
+              "observed": 0.0,
+              "expected": 5.66,
+              "unit": "req/s",
+              "normal": [
+                4.136,
+                7.638
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 0.0,
+            "p95_ms": null,
+            "slow": null,
+            "errors": null,
+            "failed": null,
+            "rps_normal": 39.2708,
+            "p95_ms_normal": 0.8371,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "post-storage-memcached": {
+          "kind": "Cache",
+          "description": null,
+          "why": [
+            "neighbour of post-storage-service"
+          ],
+          "rank": 18,
+          "degree": 0.21,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        },
+        "post-storage-mongodb": {
+          "kind": "Database",
+          "description": null,
+          "why": [
+            "neighbour of post-storage-service"
+          ],
+          "rank": 6,
+          "degree": 5.21,
+          "in_alarm": true,
+          "since": 1798242990.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "rx_bytes",
+              "share": 0.553,
+              "direction": "down",
+              "observed": 17.66,
+              "expected": 9389.0,
+              "unit": "B/s",
+              "normal": [
+                6561.0,
+                13430.0
+              ]
+            },
+            {
+              "feature": "rx_packets",
+              "share": 0.184,
+              "direction": "down",
+              "observed": 0.1859,
+              "expected": 13.63,
+              "unit": "pkt/s",
+              "normal": [
+                10.85,
+                17.07
+              ]
+            },
+            {
+              "feature": "tx_packets",
+              "share": 0.159,
+              "direction": "down",
+              "observed": 0.09294,
+              "expected": 10.14,
+              "unit": "pkt/s",
+              "normal": [
+                7.934,
+                12.88
+              ]
+            }
+          ],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        }
+      },
+      "edges": [
+        {
+          "caller": "nginx-thrift",
+          "callee": "compose-post-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 38.9444,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.717,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.432
+          }
+        },
+        {
+          "caller": "nginx-thrift",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": null
+        },
+        {
+          "caller": "nginx-thrift",
+          "callee": "user-timeline-service",
+          "relation": "CALLS",
+          "calls": null
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.216
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.218
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 41.3333,
+            "failed": 1.0,
+            "unanswered": 1.0,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.192
+          }
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": null
+        },
+        {
+          "caller": "user-timeline-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": null
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "home-timeline-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.394
+          }
+        },
+        {
+          "caller": "post-storage-service",
+          "callee": "post-storage-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.352
+          }
+        },
+        {
+          "caller": "post-storage-service",
+          "callee": "post-storage-memcached",
+          "relation": "USES",
+          "calls": null
+        }
+      ],
+      "all_calls": [
+        {
+          "caller": "nginx-thrift",
+          "callee": "compose-post-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 38.9444,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.717,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.432
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 41.3333,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.2625,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.268
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.216
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.218
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "text-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 41.3333,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.312,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.314
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "media-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 41.3333,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.2665,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.264
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "unique-id-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 41.3333,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.266,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.26
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 41.3333,
+            "failed": 1.0,
+            "unanswered": 1.0,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.192
+          }
+        },
+        {
+          "caller": "text-service",
+          "callee": "user-mention-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 41.3333,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.236,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.214
+          }
+        },
+        {
+          "caller": "text-service",
+          "callee": "url-shorten-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 41.3333,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.2885,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.284
+          }
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "social-graph-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.175
+          }
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "home-timeline-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.394
+          }
+        },
+        {
+          "caller": "post-storage-service",
+          "callee": "post-storage-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.352
+          }
+        },
+        {
+          "caller": "social-graph-service",
+          "callee": "social-graph-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.179
+          }
+        },
+        {
+          "caller": "url-shorten-service",
+          "callee": "url-shorten-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 41.3333,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.3875,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.407
+          }
+        },
+        {
+          "caller": "user-timeline-service",
+          "callee": "user-timeline-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.424
+          }
+        },
+        {
+          "caller": "user-timeline-service",
+          "callee": "user-timeline-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.135
+          }
+        },
+        {
+          "caller": "user-mention-service",
+          "callee": "user-memcached",
+          "relation": "USES",
+          "calls": {
+            "rps": 41.3333,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.364,
+            "rps_normal": 39.2708,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.367
+          }
+        }
+      ]
+    },
+    "text": "SNAPSHOT 23:56:30 UTC | detector: in alarm since 23:56:00\nValues below: the last 30 s (23:56:00-23:56:30) against normal (23:51:16-23:55:00)\nDegree: a service's anomaly score divided by its alarm threshold, set on healthy runs (above 1: in alarm). It tells how abnormal the service is, not that it is the cause\nIMPACT at nginx-thrift: failed requests 100.0% (normal 0.0%), p95 5.25 ms (normal 7.1 ms), requests over 1 s 0.0% (normal 0.0%), 41.3 req/s (before 39.3 req/s). Traffic below is against normal, the change of this load taken out\n\nnginx-thrift [service; Orcrist #1; new error lines]\n  The gateway: takes the HTTP requests (compose a post, read the timelines, user actions) and calls the services that answer them.\n  detector: degree 176 (in alarm since 23:56:00)\n    net_p95_ms 15840 ms (expected 0.707, normal 0.362-1.14) up, 54% of the score\n    net_p50_ms 6862 ms (expected 0.551, normal 0.239-0.941) up, 46% of the score\n    cpu_user 19.9 mC (expected 32.1, normal 24.3-42.3) down, 0% of the score\n  requests: traffic 1.0x, p95 5.25 ms (normal 7.1 ms), errors 100.0% (normal 0.0%)\n  new error line x1610: ComposePost(): compost_post failure: connect() failed: Connection refused, client: 10.244.1.44, server: localhost, request: \"POST http://localhost:8080/wrk2-api/post/compose HTTP/1.1\", host: \"10.96.75\n\npost-storage-service [service; Orcrist #2; 100% of the failed requests start here; named in the new error lines of compose-post-service]\n  Stores posts and reads them back.\n  detector: degree 35.9 (in alarm since 23:56:00)\n    no_span_share 100 % (expected 0, normal 0-0.221) up, 57% of the score\n    rps 0 req/s (expected 14.8, normal 10.1-21.4) down, 18% of the score\n    tx_bytes 2575 B/s (expected 19490, normal 11090-34260) down, 10% of the score\n  requests: traffic 0.0x, no requests served (p95 normal 0.524 ms), errors not tagged in its spans\n\nhome-timeline-redis [cache; Orcrist #3]\n  detector: degree 16.6 (in alarm since 23:56:30)\n    tx_bytes 0 B/s (expected 2071, normal 1494-2871) down, 46% of the score\n    rx_bytes 0 B/s (expected 17540, normal 11080-27760) down, 34% of the score\n    rx_packets 0 pkt/s (expected 15, normal 11.3-19.8) down, 10% of the score\n  requests: no spans of its own: see the calls it receives\n\nhome-timeline-service [service; neighbour of home-timeline-redis, nginx-thrift, post-storage-service]\n  Keeps each user's home timeline: adds a new post to the followers' timelines and reads them back.\n  detector: degree 5.62 (in alarm since 23:56:30)\n    rx_bytes 0 B/s (expected 12570, normal 6598-23960) down, 32% of the score\n    rx_packets 0 pkt/s (expected 38.3, normal 30-48.7) down, 21% of the score\n    tx_bytes 971 B/s (expected 33450, normal 24630-45410) down, 16% of the score\n  requests: traffic 0.0x, no requests served (p95 normal 1.41 ms), errors not tagged in its spans\n\ncompose-post-service [service; neighbour of nginx-thrift, post-storage-service; new error lines]\n  Builds a new post from its parts, stores it and adds it to the timelines.\n  detector: degree 1.55 (in alarm since 23:56:30)\n    threads 2 threads (expected 37.8, normal 30.6-46.5) down, 90% of the score\n    tx_bytes 109000 B/s (expected 192300, normal 156200-236800) down, 4% of the score\n    calls_per_request 5 calls/req (expected 7.02, normal 5.56-8.8) down, 1% of the score\n  requests: traffic 1.0x, p95 3.42 ms (normal 5.69 ms), errors not tagged in its spans\n  new error line x1609: Failed to connect post-storage-client\n  new error line x1609: connect() <Host: post-storage-service Port: 9090>: Connection refused\n  new error line x1: Failed to connect post-storage-clientThrift: Fri Dec 25 23:56:06 2026 TSocket::open() connect() <Host: post-storage-service Port: 9090>: Connection refused\n\nuser-timeline-service [service; neighbour of nginx-thrift, post-storage-service]\n  Keeps the posts each user wrote: adds new ones and reads them back.\n  detector: degree 3.79 (in alarm since 23:56:30)\n    rx_packets 0.0881 pkt/s (expected 28, normal 21.6-36.2) down, 42% of the score\n    tx_packets 1.5 pkt/s (expected 34.5, normal 26.9-44.2) down, 27% of the score\n    rps 0 req/s (expected 5.66, normal 4.14-7.64) down, 14% of the score\n  requests: traffic 0.0x, no requests served (p95 normal 0.837 ms), errors not tagged in its spans\n\npost-storage-mongodb [database; neighbour of post-storage-service]\n  detector: degree 5.21 (in alarm since 23:56:30)\n    rx_bytes 17.7 B/s (expected 9389, normal 6561-13430) down, 55% of the score\n    rx_packets 0.186 pkt/s (expected 13.6, normal 10.8-17.1) down, 18% of the score\n    tx_packets 0.0929 pkt/s (expected 10.1, normal 7.93-12.9) down, 16% of the score\n  requests: no spans of its own: see the calls it receives\n\nNO SIGNAL OF THEIR OWN\n- post-storage-memcached [cache; neighbour of post-storage-service] degree 0.21, no spans of its own: see the calls it receives\n\nCALLS THAT MOVED (caller -> callee; a service uses a database or cache)\n- compose-post-service -> home-timeline-service: no calls (normal 39.3 req/s)\n- compose-post-service -> user-timeline-service: no calls (normal 39.3 req/s)\n- compose-post-service -> post-storage-service: traffic 1.0x, failed 100%, unanswered 100%, no call answered\n- home-timeline-service uses home-timeline-redis: no calls (normal 39.3 req/s)\n- post-storage-service uses post-storage-mongodb: no calls (normal 39.3 req/s)\n\nOTHER CALLS, as normal: nginx-thrift -> compose-post-service; nginx-thrift -> home-timeline-service (no calls seen); nginx-thrift -> user-timeline-service (no calls seen); home-timeline-service -> post-storage-service (no calls seen); user-timeline-service -> post-storage-service (no calls seen); post-storage-service uses post-storage-memcached (no calls seen)"
+  },
+  "triage_decision": {
+    "rationale": "There is a real incident now: nginx-thrift is returning 100% failed requests, and traces from the gateway show compose-post-service failing on store_post_client because post-storage-service never answered. The new error lines in compose-post-service explicitly say connect() to post-storage-service:9090 was refused, and post-storage-service itself shows no requests served / no spans. The downstream timeline services and post-storage-mongodb only show missing traffic consistent with that outage.",
+    "incident": true,
+    "confidence": "high",
+    "hypotheses": [
+      {
+        "service": "post-storage-service",
+        "status": "probable",
+        "claim": "post-storage-service is not accepting connections: compose-post-service reports Connection refused to post-storage-service:9090, traces show the store_post_client call reached no callee, and post-storage-service has no requests served or spans.",
+        "alternative": "If post-storage-mongodb is down, post-storage-service may be failing during startup or crashing, making the refusal appear at post-storage-service rather than the database.",
+        "suggested_tools": [
+          "get_pods_from_service",
+          "kubectl_get",
+          "kubectl_describe",
+          "get_logs",
+          "get_metrics",
+          "get_traces"
+        ],
+        "investigate_now": true
+      },
+      {
+        "service": "post-storage-mongodb",
+        "status": "to_investigate",
+        "claim": "post-storage-mongodb has no incoming calls and is in alarm, which could be the upstream problem if post-storage-service cannot start or is aborting because its database is unavailable.",
+        "alternative": "post-storage-service itself may be down independently, with the database only quiet because nothing reaches it.",
+        "suggested_tools": [
+          "get_pods_from_service",
+          "kubectl_get",
+          "kubectl_describe",
+          "get_logs",
+          "get_metrics"
+        ],
+        "investigate_now": true
+      }
+    ],
+    "discarded": [
+      {
+        "service": "nginx-thrift",
+        "reason": "It is the entry point and is failing, but the traces and new error lines show it is propagating failures from compose-post-service rather than originating them."
+      },
+      {
+        "service": "compose-post-service",
+        "reason": "It has error lines and low threads, but the concrete failure is the refused connection to post-storage-service, so compose-post-service is more likely a symptom than the root cause."
+      },
+      {
+        "service": "home-timeline-service",
+        "reason": "It only shows missing traffic because compose-post-service stopped calling it; there is no direct failure evidence at this layer."
+      },
+      {
+        "service": "user-timeline-service",
+        "reason": "It only shows missing traffic because compose-post-service stopped calling it; there is no direct failure evidence at this layer."
+      },
+      {
+        "service": "home-timeline-redis",
+        "reason": "It has no own spans and only shows zero traffic as a downstream effect of the compose-post-service outage."
+      },
+      {
+        "service": "post-storage-memcached",
+        "reason": "It has no signal of its own and no traffic change pointing to it as a cause."
+      }
+    ]
+  },
+  "auto_tasks_used": true,
+  "rca_tasks": [
+    {
+      "priority": 1,
+      "status": "completed",
+      "investigation_goal": "Explain what is happening to post-storage-service: is the fault in it, its own network included, or in another service? Lead: post-storage-service is not accepting connections: compose-post-service reports Connection refused to post-storage-service:9090, traces show the store_post_client call reached no callee, and post-storage-service has no requests served or spans.",
+      "target_resource": "post-storage-service",
+      "resource_type": "service",
+      "suggested_tools": [
+        "get_pods_from_service",
+        "kubectl_get",
+        "kubectl_describe",
+        "get_logs",
+        "get_metrics",
+        "get_traces"
+      ]
+    },
+    {
+      "priority": 2,
+      "status": "pending",
+      "investigation_goal": "Explain what is happening to post-storage-mongodb: is the fault in it, its own network included, or in another service? Lead: post-storage-mongodb has no incoming calls and is in alarm, which could be the upstream problem if post-storage-service cannot start or is aborting because its database is unavailable.",
+      "target_resource": "post-storage-mongodb",
+      "resource_type": "service",
+      "suggested_tools": [
+        "get_pods_from_service",
+        "kubectl_get",
+        "kubectl_describe",
+        "get_logs",
+        "get_metrics"
+      ]
+    },
+    {
+      "priority": 3,
+      "status": "completed",
+      "investigation_goal": "Explain what is happening to nginx-thrift: is the fault in it, its own network included, or in another service? The anomaly detector ranks it number 1 (degree 175.54, in alarm: above 1) and the triage gave no hypothesis on it.",
+      "target_resource": "nginx-thrift",
+      "resource_type": "service",
+      "suggested_tools": []
+    },
+    {
+      "priority": 4,
+      "status": "pending",
+      "investigation_goal": "Explain what is happening to home-timeline-redis: is the fault in it, its own network included, or in another service? The anomaly detector ranks it number 3 (degree 16.55, in alarm: above 1) and the triage gave no hypothesis on it.",
+      "target_resource": "home-timeline-redis",
+      "resource_type": "service",
+      "suggested_tools": []
+    },
+    {
+      "priority": 5,
+      "status": "in_progress",
+      "investigation_goal": "Explain what is happening to nginx-thrift: suppose that the fault is in it, its own network included. Which mechanism would leave what was read so far, and what else would it leave? Look for that. If no mechanism fits, do not support it.",
+      "target_resource": "nginx-thrift",
+      "resource_type": "service",
+      "suggested_tools": []
+    }
+  ],
+  "rca_analyses_list": [
+    {
+      "verdict": "supported",
+      "points_to": null,
+      "evidence": [
+        "post-storage-service had one pod, post-storage-service-9bd8bd979-r8lcs, status Running, ready 1/1, restarts 0 (get_pods_from_service).",
+        "The pod had no log lines during the last 10 minutes: 'no log line since 2026-12-25T23:50:46 UTC' (get_logs on post-storage-service service).",
+        "The Service post-storage-service maps port 9090 to targetPort 9999, and its Endpoints object points to pod 10.244.1.26 on port 9999 (kubectl_get service/endpoints).",
+        "compose-post-service reported repeated errors 'Failed to connect post-storage-client' and 'connect() <Host: post-storage-service Port: 9090>: Connection refused' while its other calls stayed present and its request traffic remained normal (snapshot).",
+        "The snapshot showed compose-post-service -> post-storage-service had traffic 1.0x with failed 100%, unanswered 100%, while compose-post-service -> user-service, text-service, media-service, and unique-id-service were normal (snapshot)."
+      ],
+      "diagnosis": "post-storage-service is not accepting TCP connections on the path exposed as post-storage-service:9090, despite its pod being Running and Ready; callers reach the service IP but get connection refused before any callee span is recorded.",
+      "reasoning": "The failure is isolated to calls into post-storage-service, while compose-post-service\u2019s other downstream calls are normal. The pod is healthy by Kubernetes status, so the remaining explanation is a problem on post-storage-service\u2019s side or its own network/listening socket, not a caller-side issue or another dependency.",
+      "task": {
+        "priority": 1,
+        "status": "completed",
+        "investigation_goal": "Explain what is happening to post-storage-service: is the fault in it, its own network included, or in another service? Lead: post-storage-service is not accepting connections: compose-post-service reports Connection refused to post-storage-service:9090, traces show the store_post_client call reached no callee, and post-storage-service has no requests served or spans.",
+        "target_resource": "post-storage-service",
+        "resource_type": "service",
+        "suggested_tools": [
+          "get_pods_from_service",
+          "kubectl_get",
+          "kubectl_describe",
+          "get_logs",
+          "get_metrics",
+          "get_traces"
+        ]
+      },
+      "insights": [
+        "post-storage-service was Kubernetes-healthy at the pod level: one pod was Running, Ready 1/1, with zero restarts.",
+        "The pod produced no log activity in the observed window, so there was no visible application-level error output during the incident period.",
+        "The Service was configured to expose port 9090 while routing to targetPort 9999, and the Endpoints object correctly pointed to the backing pod on port 9999.",
+        "compose-post-service experienced repeated connection-refused failures to post-storage-service:9090, while its other downstream dependencies remained normal.",
+        "The issue was isolated to the post-storage-service access path; the evidence indicates the service was not accepting TCP connections on the exposed path despite the pod being marked healthy."
+      ],
+      "steps_performed": [
+        "Checked post-storage-service pod health using get_pods_from_service",
+        "Checked recent post-storage-service logs using get_logs",
+        "Inspected post-storage-service Service definition using kubectl_get",
+        "Inspected post-storage-service Endpoints using kubectl_get",
+        "Correlated caller-side connection errors with post-storage-service connectivity in the final analysis"
+      ],
+      "tools_stats": {
+        "get_pods_from_service": 1,
+        "get_logs": 1,
+        "kubectl_get": 2,
+        "submit_verdict": 1
+      },
+      "message_history": [
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_pods_from_service",
+              "args": {
+                "service_name": "post-storage-service"
+              },
+              "id": "call_81a7f47f83fd4e70b0b1957ce7cafce5",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service_name\": \"post-storage-service\",\n  \"namespace\": \"test-social-network\",\n  \"pods\": [\n    {\n      \"pod_name\": \"post-storage-service-9bd8bd979-r8lcs\",\n      \"pod_status\": \"Running\",\n      \"ready\": \"1/1\",\n      \"restarts\": 0\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_logs",
+              "args": {
+                "resource_name": "post-storage-service",
+                "resource_type": "service",
+                "minutes": 10,
+                "important": true
+              },
+              "id": "call_80d5773aff6d4302bfd0d1cef7e7a215",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "post-storage-service-9bd8bd979-r8lcs: no log line since 2026-12-25T23:50:46 UTC, the start of the observed period."
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "kubectl_get",
+              "args": {
+                "resourceType": "service",
+                "name": "post-storage-service",
+                "namespace": "test-social-network",
+                "output": "yaml",
+                "allNamespaces": false,
+                "labelSelector": "",
+                "fieldSelector": "",
+                "sortBy": "",
+                "context": ""
+              },
+              "id": "call_141173849c014fceb03367cf6e55ecd7",
+              "type": "tool_call"
+            },
+            {
+              "name": "kubectl_get",
+              "args": {
+                "resourceType": "endpoints",
+                "name": "post-storage-service",
+                "namespace": "test-social-network",
+                "output": "yaml",
+                "allNamespaces": false,
+                "labelSelector": "",
+                "fieldSelector": "",
+                "sortBy": "",
+                "context": ""
+              },
+              "id": "call_27a4a0a73e954da0b8d44e1a85bc2371",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "apiVersion: v1\nkind: Service\nmetadata:\n  annotations:\n    meta.helm.sh/release-name: social-network\n    meta.helm.sh/release-namespace: test-social-network\n  creationTimestamp: \"2026-12-25T23:48:44Z\"\n  labels:\n    app.kubernetes.io/managed-by: Helm\n  name: post-storage-service\n  namespace: test-social-network\n  resourceVersion: \"3268\"\n  uid: dc286c55-fbb2-42f2-898e-108eb9469ec2\nspec:\n  clusterIP: 10.96.26.94\n  clusterIPs:\n  - 10.96.26.94\n  internalTrafficPolicy: Cluster\n  ipFamilies:\n  - IPv4\n  ipFamilyPolicy: SingleStack\n  ports:\n  - name: \"9090\"\n    port: 9090\n    protocol: TCP\n    targetPort: 9999\n  selector:\n    service: post-storage-service\n  sessionAffinity: None\n  type: ClusterIP\nstatus:\n  loadBalancer: {}\n"
+        },
+        {
+          "type": "ToolMessage",
+          "content": "apiVersion: v1\nkind: Endpoints\nmetadata:\n  creationTimestamp: \"2026-12-25T23:48:44Z\"\n  labels:\n    app.kubernetes.io/managed-by: Helm\n  name: post-storage-service\n  namespace: test-social-network\n  resourceVersion: \"3269\"\n  uid: 3a06aa49-14d8-4502-af92-85689d5a64be\nsubsets:\n- addresses:\n  - ip: 10.244.1.26\n    nodeName: kind-worker\n    targetRef:\n      kind: Pod\n      name: post-storage-service-9bd8bd979-r8lcs\n      namespace: test-social-network\n      uid: f64a3c73-23ea-493e-829f-adbcd8660aa4\n  ports:\n  - name: \"9090\"\n    port: 9999\n    protocol: TCP\n"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "submit_verdict",
+              "args": {
+                "evidence": [
+                  "post-storage-service had one pod, post-storage-service-9bd8bd979-r8lcs, status Running, ready 1/1, restarts 0 (get_pods_from_service).",
+                  "The pod had no log lines during the last 10 minutes: 'no log line since 2026-12-25T23:50:46 UTC' (get_logs on post-storage-service service).",
+                  "The Service post-storage-service maps port 9090 to targetPort 9999, and its Endpoints object points to pod 10.244.1.26 on port 9999 (kubectl_get service/endpoints).",
+                  "compose-post-service reported repeated errors 'Failed to connect post-storage-client' and 'connect() <Host: post-storage-service Port: 9090>: Connection refused' while its other calls stayed present and its request traffic remained normal (snapshot).",
+                  "The snapshot showed compose-post-service -> post-storage-service had traffic 1.0x with failed 100%, unanswered 100%, while compose-post-service -> user-service, text-service, media-service, and unique-id-service were normal (snapshot)."
+                ],
+                "diagnosis": "post-storage-service is not accepting TCP connections on the path exposed as post-storage-service:9090, despite its pod being Running and Ready; callers reach the service IP but get connection refused before any callee span is recorded.",
+                "reasoning": "The failure is isolated to calls into post-storage-service, while compose-post-service\u2019s other downstream calls are normal. The pod is healthy by Kubernetes status, so the remaining explanation is a problem on post-storage-service\u2019s side or its own network/listening socket, not a caller-side issue or another dependency.",
+                "verdict": "supported",
+                "points_to": null
+              },
+              "id": "call_e55c09eedde348bebd53fbb16f619bf8",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Verdict submitted successfully. Investigation complete."
+        }
+      ]
+    },
+    {
+      "verdict": "refuted",
+      "points_to": "post-storage-service",
+      "evidence": [
+        "nginx-thrift: 100.0% failed requests in the 23:56:00-23:56:30 window; p95 5.25 ms vs normal 7.1 ms; 41.3 req/s vs normal 39.3 req/s (detector snapshot).",
+        "nginx-thrift error line x1610: \"ComposePost(): compost_post failure: connect() failed: Connection refused\" on requests to /wrk2-api/post/compose (detector snapshot).",
+        "compose-post-service: new error lines x1609 and x1 report \"Failed to connect post-storage-client\" and \"connect() <Host: post-storage-service Port: 9090>: Connection refused\" (detector snapshot).",
+        "post-storage-service pod is Running, Ready 1/1, with 0 restarts (kubectl get pods)."
+      ],
+      "diagnosis": "The compose-post path is failing downstream because compose-post-service cannot connect to post-storage-service on port 9090; the connection is refused, so compose-post requests fail and nginx-thrift returns those failures upstream.",
+      "reasoning": "nginx-thrift itself is running and its traffic is unchanged, while the concrete connection-refused errors appear in compose-post-service against post-storage-service. That fits a downstream service availability/connectivity problem better than a fault in nginx-thrift.",
+      "task": {
+        "priority": 3,
+        "status": "completed",
+        "investigation_goal": "Explain what is happening to nginx-thrift: is the fault in it, its own network included, or in another service? The anomaly detector ranks it number 1 (degree 175.54, in alarm: above 1) and the triage gave no hypothesis on it.",
+        "target_resource": "nginx-thrift",
+        "resource_type": "service",
+        "suggested_tools": []
+      },
+      "insights": [
+        "post-storage-service was healthy at the pod level during the incident: Running, Ready 1/1, with 0 restarts",
+        "No direct error trace was found on compose-post-service in the sampled window, suggesting the failure was surfaced on callers or downstream spans instead",
+        "nginx-thrift experienced a 100% failed-request window for compose-post traffic, indicating the user-facing failure propagated to the ingress layer",
+        "The key error pattern was connection refusal from compose-post-service to post-storage-service on port 9090, showing a downstream connectivity/availability issue rather than an nginx-thrift problem",
+        "The most likely fault domain was post-storage-service or its connectivity path, even though the pod itself appeared healthy, implying a service-level reachability or readiness mismatch"
+      ],
+      "steps_performed": [
+        "Checked the pod status for post-storage-service using get_pods_from_service",
+        "Checked compose-post-service error traces using get_traces with only_errors=true",
+        "Checked the pod status for nginx-thrift using get_pods_from_service",
+        "Correlated detector evidence from nginx-thrift and compose-post-service with pod health data and submitted the RCA verdict"
+      ],
+      "tools_stats": {
+        "get_pods_from_service": 2,
+        "get_traces": 1,
+        "submit_verdict": 1
+      },
+      "message_history": [
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_pods_from_service",
+              "args": {
+                "service_name": "post-storage-service"
+              },
+              "id": "call_4bd1060acdfb48629de78b4e0761ed7f",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service_name\": \"post-storage-service\",\n  \"namespace\": \"test-social-network\",\n  \"pods\": [\n    {\n      \"pod_name\": \"post-storage-service-9bd8bd979-r8lcs\",\n      \"pod_status\": \"Running\",\n      \"ready\": \"1/1\",\n      \"restarts\": 0\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_traces",
+              "args": {
+                "service_name": "compose-post-service",
+                "only_errors": true,
+                "min_duration_ms": null,
+                "minutes": 10
+              },
+              "id": "call_26b460fbf78945849fb612cdf2f68757",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"compose-post-service\",\n  \"info\": \"No trace where a span of 'compose-post-service' has an error, in 23:50:46-23:57:12 UTC (last 6.4 min). The service does have other traces in this window. A failure can be marked only on the callers: search again without only_errors.\"\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_pods_from_service",
+              "args": {
+                "service_name": "nginx-thrift"
+              },
+              "id": "call_fa925099882e4207a4392158fba84bbb",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service_name\": \"nginx-thrift\",\n  \"namespace\": \"test-social-network\",\n  \"pods\": [\n    {\n      \"pod_name\": \"nginx-thrift-7c48f57-dcl6m\",\n      \"pod_status\": \"Running\",\n      \"ready\": \"1/1\",\n      \"restarts\": 0\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "submit_verdict",
+              "args": {
+                "evidence": [
+                  "nginx-thrift: 100.0% failed requests in the 23:56:00-23:56:30 window; p95 5.25 ms vs normal 7.1 ms; 41.3 req/s vs normal 39.3 req/s (detector snapshot).",
+                  "nginx-thrift error line x1610: \"ComposePost(): compost_post failure: connect() failed: Connection refused\" on requests to /wrk2-api/post/compose (detector snapshot).",
+                  "compose-post-service: new error lines x1609 and x1 report \"Failed to connect post-storage-client\" and \"connect() <Host: post-storage-service Port: 9090>: Connection refused\" (detector snapshot).",
+                  "post-storage-service pod is Running, Ready 1/1, with 0 restarts (kubectl get pods)."
+                ],
+                "diagnosis": "The compose-post path is failing downstream because compose-post-service cannot connect to post-storage-service on port 9090; the connection is refused, so compose-post requests fail and nginx-thrift returns those failures upstream.",
+                "reasoning": "nginx-thrift itself is running and its traffic is unchanged, while the concrete connection-refused errors appear in compose-post-service against post-storage-service. That fits a downstream service availability/connectivity problem better than a fault in nginx-thrift.",
+                "verdict": "refuted",
+                "points_to": "post-storage-service"
+              },
+              "id": "call_6dbee7a93ec449e8a86d1a61327420cb",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Verdict submitted successfully. Investigation complete."
+        }
+      ]
+    },
+    {
+      "verdict": "refuted",
+      "points_to": "post-storage-service",
+      "evidence": [
+        "nginx-thrift had 100.0% failed requests in 23:56:00-23:56:30 UTC, with p95 5.25 ms vs normal 7.1 ms and traffic 41.3 req/s vs normal 39.3 req/s (detector snapshot).",
+        "nginx-thrift new error line x1610: \"ComposePost(): compost_post failure: connect() failed: Connection refused\" on POST /wrk2-api/post/compose (detector snapshot).",
+        "get_traces for nginx-thrift in the last 5 minutes shows an error group where the problem is a \"call without answer\" at compose-post-service operation store_post_client to post-storage-service, with reached_callee=false and duration_ms 0.6.",
+        "compose-post-service new error lines report \"Failed to connect post-storage-client\" and \"connect() <Host: post-storage-service Port: 9090>: Connection refused\"; its requests remained at normal traffic and the snapshot says errors were not tagged in its spans."
+      ],
+      "diagnosis": "nginx-thrift is returning 500s because its compose-post path is failing downstream: compose-post-service cannot connect to post-storage-service at Port 9090, so the compose request fails before completing.",
+      "reasoning": "The failure is anchored in the downstream call chain: compose-post-service logs and traces show connection refused to post-storage-service, while nginx-thrift\u2019s own load is not elevated and its errors match that downstream failure. This explains the 500s better than a fault inside nginx-thrift itself.",
+      "task": {
+        "priority": 5,
+        "status": "completed",
+        "investigation_goal": "Explain what is happening to nginx-thrift: suppose that the fault is in it, its own network included. Which mechanism would leave what was read so far, and what else would it leave? Look for that. If no mechanism fits, do not support it.",
+        "target_resource": "nginx-thrift",
+        "resource_type": "service",
+        "suggested_tools": []
+      },
+      "insights": [
+        "compose-post-service had no direct error spans in the last 5 minutes, suggesting the failure was likely occurring in a caller or downstream dependency rather than inside that service itself.",
+        "nginx-thrift was returning 500s on both /wrk2-api/home-timeline/read and /wrk2-api/user-timeline/read, indicating user-visible request failures at the edge.",
+        "The compose-post request path showed a failed downstream call from compose-post-service to post-storage-service: the trace problem was a 'call without answer' on store_post_client with reached_callee=false.",
+        "compose-post-service logs/evidence indicated connection refused errors when connecting to post-storage-service on port 9090, confirming a dependency outage or unreachability.",
+        "The failure chain points to post-storage-service as the root cause, not nginx-thrift or compose-post-service themselves."
+      ],
+      "steps_performed": [
+        "Checked compose-post-service errors using get_traces",
+        "Checked nginx-thrift errors using get_traces",
+        "Analyzed nginx-thrift error traces to identify failing downstream calls",
+        "Correlated trace findings with compose-post-service failure evidence from the submitted verdict",
+        "Submitted verdict identifying post-storage-service as the likely root cause"
+      ],
+      "tools_stats": {
+        "get_traces": 2,
+        "submit_verdict": 1
+      },
+      "message_history": [
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_traces",
+              "args": {
+                "service_name": "compose-post-service",
+                "only_errors": true,
+                "min_duration_ms": null,
+                "minutes": 5
+              },
+              "id": "call_72157aa6f671434292813e882bcf6b7e",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"compose-post-service\",\n  \"info\": \"No trace where a span of 'compose-post-service' has an error, in 23:52:43-23:57:43 UTC (last 5.0 min). The service does have other traces in this window. A failure can be marked only on the callers: search again without only_errors.\"\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_traces",
+              "args": {
+                "service_name": "nginx-thrift",
+                "only_errors": true,
+                "min_duration_ms": null,
+                "minutes": 5
+              },
+              "id": "call_0e88409b21af4158941e561a21d0bfff",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"nginx-thrift\",\n  \"window\": \"23:52:50-23:57:50 UTC (last 5.0 min)\",\n  \"filter\": \"an error\",\n  \"traces_count\": 20,\n  \"groups\": [\n    {\n      \"traces\": \"8 of 20\",\n      \"newest_utc\": \"23:57:50\",\n      \"has_error\": true,\n      \"look_at\": {\n        \"problem\": \"call without answer\",\n        \"service\": \"compose-post-service\",\n        \"operation\": \"store_post_client\",\n        \"duration_ms\": 0.6,\n        \"calls\": \"post-storage-service\",\n        \"reached_callee\": false\n      },\n      \"latency_ms\": {\n        \"median\": 4.4,\n        \"max\": 5.4\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> text-service -> media-service -> unique-id-service -> user-service -> text-service -> url-shorten-service -> user-mention-service -> url-shorten-service -> compose-post-service\",\n      \"trace_ids\": [\n        \"72980eed15dfde9c\",\n        \"76eac81ce8323aa8\",\n        \"2bc41528164fe976\"\n      ]\n    },\n    {\n      \"traces\": \"8 of 20\",\n      \"newest_utc\": \"23:57:50\",\n      \"has_error\": true,\n      \"look_at\": {\n        \"problem\": \"error, but no call below it is marked as failed: read the logs of the services in the sequence\",\n        \"service\": \"nginx-thrift\",\n        \"operation\": \"/wrk2-api/home-timeline/read\",\n        \"duration_ms\": 1.8,\n        \"status\": \"500\"\n      },\n      \"latency_ms\": {\n        \"median\": 2.3,\n        \"max\": 2.9\n      },\n      \"sequence\": \"nginx-thrift -> home-timeline-service\",\n      \"trace_ids\": [\n        \"41fd43d1d7be7259\",\n        \"83b44ab3d11dd84a\",\n        \"7c72b8bb4bc7cfda\"\n      ]\n    },\n    {\n      \"traces\": \"4 of 20\",\n      \"newest_utc\": \"23:57:50\",\n      \"has_error\": true,\n      \"look_at\": {\n        \"problem\": \"error, but no call below it is marked as failed: read the logs of the services in the sequence\",\n        \"service\": \"nginx-thrift\",\n        \"operation\": \"/wrk2-api/user-timeline/read\",\n        \"duration_ms\": 2.4,\n        \"status\": \"500\"\n      },\n      \"latency_ms\": {\n        \"median\": 2.9,\n        \"max\": 3.3\n      },\n      \"sequence\": \"nginx-thrift -> user-timeline-service\",\n      \"trace_ids\": [\n        \"501a3716b936e906\",\n        \"3394d099076a18cc\",\n        \"725c232817294147\"\n      ]\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "submit_verdict",
+              "args": {
+                "evidence": [
+                  "nginx-thrift had 100.0% failed requests in 23:56:00-23:56:30 UTC, with p95 5.25 ms vs normal 7.1 ms and traffic 41.3 req/s vs normal 39.3 req/s (detector snapshot).",
+                  "nginx-thrift new error line x1610: \"ComposePost(): compost_post failure: connect() failed: Connection refused\" on POST /wrk2-api/post/compose (detector snapshot).",
+                  "get_traces for nginx-thrift in the last 5 minutes shows an error group where the problem is a \"call without answer\" at compose-post-service operation store_post_client to post-storage-service, with reached_callee=false and duration_ms 0.6.",
+                  "compose-post-service new error lines report \"Failed to connect post-storage-client\" and \"connect() <Host: post-storage-service Port: 9090>: Connection refused\"; its requests remained at normal traffic and the snapshot says errors were not tagged in its spans."
+                ],
+                "diagnosis": "nginx-thrift is returning 500s because its compose-post path is failing downstream: compose-post-service cannot connect to post-storage-service at Port 9090, so the compose request fails before completing.",
+                "reasoning": "The failure is anchored in the downstream call chain: compose-post-service logs and traces show connection refused to post-storage-service, while nginx-thrift\u2019s own load is not elevated and its errors match that downstream failure. This explains the 500s better than a fault inside nginx-thrift itself.",
+                "verdict": "refuted",
+                "points_to": "post-storage-service"
+              },
+              "id": "call_cd274c01411c4958ac831e69b5143bdd",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Verdict submitted successfully. Investigation complete."
+        }
+      ]
+    }
+  ],
+  "tasks_to_be_executed": [],
+  "final_report": {
+    "root_cause": "post-storage-service stopped accepting Thrift/TCP connections on its exposed path (service port 9090 -> targetPort 9999), so compose-post-service got \"Connection refused\" on store_post_client and the request failed before any callee span was recorded. The service pod was still Running and Ready 1/1 with no recent logs, so this was not a caller-side issue or a Kubernetes pod-unready event; the missing piece is why the listener/socket in post-storage-service dropped or was misbound at that moment.",
+    "affected_resources": [
+      "post-storage-service",
+      "compose-post-service",
+      "nginx-thrift",
+      "home-timeline-service",
+      "user-timeline-service",
+      "home-timeline-redis"
+    ],
+    "evidence_summary": "The strongest evidence is the explicit failure chain: nginx-thrift returned 100% failed compose-post requests, compose-post-service logged \"Failed to connect post-storage-client\" and \"connect() <Host: post-storage-service Port: 9090>: Connection refused\", and traces showed the store_post_client call never reached a callee. The post-storage-service investigation confirmed the pod was Running and Ready 1/1, its Service/Endpoints were configured normally, and it had no logs in the incident window, which points to an application/listener/network issue inside post-storage-service rather than a caller problem. Downstream timeline services and redis instances only showed missing traffic as a consequence of the compose-post outage.",
+    "investigation_summary": "I first considered the gateway failure at nginx-thrift, but traces and error lines showed it was propagating a downstream compose-post failure, so nginx-thrift was refuted. The dedicated investigation of post-storage-service was supported: Kubernetes showed the pod healthy, yet callers received connection refused on port 9090 and no callee span was created. That localizes the fault to post-storage-service itself, specifically its inability to accept connections. No completed evidence supports an alternative root cause such as the cache or timeline services.",
+    "detection": true,
+    "localization": [
+      "post-storage-service"
+    ]
+  },
+  "prompts_config": {},
+  "langsmith_run_id": "089ff39d-ddd5-4886-934b-6737604c14bb",
+  "experiment_name": "Q - Hypothesis Orcrist P2 B7 - Social Network - Port misconfig post-storage (test_port_misconfig_post_storage_social_network__r3_attempt-1)",
+  "agent_id": "Q",
+  "agent_configuration_name": "Q - Hypothesis Orcrist P2 B7",
+  "stats": {
+    "run_id": "089ff39d-ddd5-4886-934b-6737604c14bb",
+    "experiment_name": "Q - Hypothesis Orcrist P2 B7 - Social Network - Port misconfig post-storage (test_port_misconfig_post_storage_social_network__r3",
+    "status": "success",
+    "execution_time_seconds": 93.090315,
+    "total_tokens": 91170,
+    "total_cost": 0.059701500000000005,
+    "langsmith_url": "https://smith.langchain.com/o/c6e347a7-d8e4-4610-b18c-5a37e9448bb6/projects/p/9d66e647-0a32-4360-8198-97ce7fda45ac/r/089ff39d-ddd5-4886-934b-6737604c14bb?trace_id=089ff39d-ddd5-4886-934b-6737604c14bb&start_time=2026-12-25T23:57:08.905522",
+    "agent_stats": {
+      "supervisor_agent": {
+        "total_tokens": 7838,
+        "input_tokens": 6369,
+        "output_tokens": 1469,
+        "cost": 0.0066105,
+        "runs_count": 2,
+        "execution_time_seconds": 6.075747,
+        "models": [
+          "gpt-5.4-mini"
+        ]
+      },
+      "rca_agent": {
+        "total_tokens": 70950,
+        "input_tokens": 60872,
+        "output_tokens": 10078,
+        "cost": 0.045351,
+        "runs_count": 3,
+        "execution_time_seconds": 106.06956299999999,
+        "models": [
+          "gpt-5.4-mini"
+        ]
+      },
+      "schedule_rca_tasks": {
+        "total_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+        "runs_count": 2,
+        "execution_time_seconds": 0.006885,
+        "models": []
+      },
+      "planner_agent": {
+        "total_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+        "runs_count": 1,
+        "execution_time_seconds": 0.002877,
+        "models": []
+      },
+      "triage_agent": {
+        "total_tokens": 12382,
+        "input_tokens": 10662,
+        "output_tokens": 1720,
+        "cost": 0.00774,
+        "runs_count": 1,
+        "execution_time_seconds": 14.277853,
+        "models": [
+          "gpt-5.4-mini"
+        ]
+      }
+    }
+  },
+  "testbed": {
+    "application_name": [
+      "Social Network"
+    ],
+    "fault_name": "Port misconfig post-storage",
+    "target_namespace": "test-social-network",
+    "trace_service_starting_point": "nginx-thrift",
+    "rca_tasks_per_iteration": "2",
+    "max_tool_calls": "7",
+    "triage_max_tool_calls": "3"
+  },
+  "jaeger_start_us": null,
+  "evaluation": {
+    "detection": true,
+    "localization": true,
+    "localization_any": true,
+    "localization_legacy": true,
+    "blamed_harness": false,
+    "rca_score": 3,
+    "rca_motivation": "The agent correctly identifies the right component (post-storage-service), the symptom (connection refused on port 9090), and that traffic is effectively not being accepted, but it attributes this to the listener/socket in the service being misbound rather than to the Kubernetes Service targetPort being changed to a non-listening port (9999). It has the correct high-level behavior but misses the specific mechanical cause (Service misconfiguration of targetPort)."
+  }
+}

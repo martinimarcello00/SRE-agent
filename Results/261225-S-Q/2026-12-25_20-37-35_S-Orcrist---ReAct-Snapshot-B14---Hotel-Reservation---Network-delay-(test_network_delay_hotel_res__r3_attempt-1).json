@@ -1,0 +1,930 @@
+{
+  "app_name": "Hotel Reservation",
+  "app_summary": "The application implements a hotel reservation service, built with Go and gRPC. The initial project is extended in several ways, including adding back-end in-memory and persistent databases, adding a recommender system for obtaining hotel recommendations, and adding the functionality to place a hotel reservation.",
+  "target_namespace": "test-hotel-reservation",
+  "trace_service_starting_point": "frontend",
+  "symptoms": [],
+  "rca_tasks": [],
+  "rca_analyses_list": [
+    {
+      "diagnosis": "The frontend is blocked on the `user` gRPC call: `/user.User/CheckUser` takes about 10,000 ms in the frontend span while the `user` server span completes in ~0.016 ms, so the delay is not due to user-side processing. The `user-66d5d6f874-99f29` pod also had a prior container failure/restart (`Last State: Terminated`, `Reason: Error`, `Exit Code: 2`), indicating instability on the `user` path that matches the request stalls seen at the frontend.",
+      "tools_stats": {
+        "get_traces": 1,
+        "get_trace": 1,
+        "get_pods_from_service": 1,
+        "get_logs": 2,
+        "get_metrics": 1,
+        "kubectl_describe": 1,
+        "submit_final_report": 1
+      },
+      "message_history": [
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis: the latency spike is caused by frontend requests waiting on the `user` service, so I\u2019ll inspect recent frontend traces for long-duration or error cases to see where the delay starts.",
+          "tool_calls": [
+            {
+              "name": "get_traces",
+              "args": {
+                "service_name": "frontend",
+                "only_errors": false,
+                "min_duration_ms": 5000,
+                "minutes": 10
+              },
+              "id": "call_d1334a1a6187492b901d3001ce9a7af6",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"frontend\",\n  \"window\": \"20:27:04-20:36:14 UTC (last 9.2 min)\",\n  \"filter\": \"a duration of at least 5000 ms\",\n  \"traces_count\": 20,\n  \"groups\": [\n    {\n      \"traces\": \"20 of 20\",\n      \"newest_utc\": \"20:36:14\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time waiting for this call\",\n        \"service\": \"frontend\",\n        \"operation\": \"/user.User/CheckUser\",\n        \"duration_ms\": 10000.7,\n        \"calls\": \"user\",\n        \"reached_callee\": true,\n        \"callee_worked_ms\": 0.0\n      },\n      \"latency_ms\": {\n        \"median\": 10003.4,\n        \"max\": 10008.3\n      },\n      \"sequence\": \"frontend -> user -> frontend -> reservation\",\n      \"trace_ids\": [\n        \"748bd430b923a440\",\n        \"6673f9e1b47e2ae6\",\n        \"07163fa2d1e6e608\"\n      ]\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis: the `user` service itself is not doing useful work and may be blocked before or during a downstream call; I\u2019ll inspect one representative slow trace to identify the exact failing span or missing callee.",
+          "tool_calls": [
+            {
+              "name": "get_trace",
+              "args": {
+                "trace_id": "748bd430b923a440"
+              },
+              "id": "call_78f701c2d94946c6bf306536cbdf5fc0",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"traceID\": \"748bd430b923a440\",\n  \"start_utc\": \"20:36:14\",\n  \"latency_ms\": 10008.273,\n  \"has_error\": false,\n  \"look_at\": {\n    \"problem\": \"most time waiting for this call\",\n    \"service\": \"frontend\",\n    \"operation\": \"/user.User/CheckUser\",\n    \"duration_ms\": 10000.71,\n    \"calls\": \"user\",\n    \"reached_callee\": true,\n    \"callee_worked_ms\": 0.016\n  },\n  \"spans\": 5,\n  \"tree\": [\n    \"frontend | server | HTTP POST /reservation | +0.0 ms | took 10008.3 ms | status 200\",\n    \"  frontend | client | /user.User/CheckUser | +0.0 ms | took 10000.7 ms\",\n    \"    user | server | /user.User/CheckUser | +0.4 ms | took 0.0 ms\",\n    \"  frontend | client | /reservation.Reservation/MakeReservation | +10000.8 ms | took 7.5 ms\",\n    \"    reservation | server | /reservation.Reservation/MakeReservation | +10001.2 ms | took 6.8 ms\"\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis: the `user` pod may be unhealthy or restarting, causing client-side stalls despite the short server span. I\u2019ll check the pods behind `user` for crash/restart signals.",
+          "tool_calls": [
+            {
+              "name": "get_pods_from_service",
+              "args": {
+                "service_name": "user"
+              },
+              "id": "call_2956cc9c32a94f39b664e46ffdfcac06",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service_name\": \"user\",\n  \"namespace\": \"test-hotel-reservation\",\n  \"pods\": [\n    {\n      \"pod_name\": \"user-66d5d6f874-99f29\",\n      \"pod_status\": \"Running\",\n      \"ready\": \"1/1\",\n      \"restarts\": 1\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis: the delay is caused by a timeout or retry path visible in the application logs, either in `frontend` or `user`, so I\u2019ll check both services\u2019 recent error/warning logs in parallel.",
+          "tool_calls": [
+            {
+              "name": "get_logs",
+              "args": {
+                "resource_name": "frontend",
+                "resource_type": "service",
+                "minutes": 10,
+                "important": true
+              },
+              "id": "call_cf0d0c441df04ba6a1cd39c209c30c12",
+              "type": "tool_call"
+            },
+            {
+              "name": "get_logs",
+              "args": {
+                "resource_name": "user",
+                "resource_type": "service",
+                "minutes": 10,
+                "important": true
+              },
+              "id": "call_0743370eb57a44a88f364cc91517bd53",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "frontend-7fc7ddc9db-vt5xq: no log line since 2026-12-25T20:27:04 UTC, the start of the observed period."
+        },
+        {
+          "type": "ToolMessage",
+          "content": "user-66d5d6f874-99f29: no log line since 2026-12-25T20:27:04 UTC, the start of the observed period."
+        },
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis: the `user` service may have a single pod that restarted and is experiencing transient readiness/network issues, so I\u2019ll inspect its live metrics and the pod description for recent events, readiness probes, and restarts.",
+          "tool_calls": [
+            {
+              "name": "get_metrics",
+              "args": {
+                "resource_name": "user",
+                "resource_type": "service"
+              },
+              "id": "call_dffbe3dfbedf4883be8d539d876397b3",
+              "type": "tool_call"
+            },
+            {
+              "name": "kubectl_describe",
+              "args": {
+                "resourceType": "pod",
+                "name": "user-66d5d6f874-99f29",
+                "namespace": "test-hotel-reservation",
+                "context": "",
+                "allNamespaces": false
+              },
+              "id": "call_a850d6a598b145dea3a1001372fbd267",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service_name\": \"user\",\n  \"pods\": [\n    {\n      \"pod\": \"user-66d5d6f874-99f29\",\n      \"time_utc\": \"20:37:09\",\n      \"metrics\": {\n        \"cpu_cores\": 0.00079,\n        \"cpu_user_cores\": 0.000478,\n        \"cpu_system_cores\": 0.000312,\n        \"cpu_throttled_seconds_per_s\": 0.0,\n        \"memory_working_set_mib\": 6.28,\n        \"memory_rss_mib\": 5.6,\n        \"threads\": 10.0,\n        \"network_receive_kib_per_s\": 0.266,\n        \"network_transmit_kib_per_s\": 0.368,\n        \"network_receive_packets_per_s\": 2.25,\n        \"network_transmit_packets_per_s\": 1.98,\n        \"network_errors_and_drops_per_s\": 0.0\n      },\n      \"limits\": {\n        \"cpu_cores\": 1.0\n      }\n    }\n  ],\n  \"note\": \"Zero network errors and drops does not rule out a network fault: loss, delay and corruption on the path leave these counters at 0. Check the traces.\"\n}"
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Name:             user-66d5d6f874-99f29\nNamespace:        test-hotel-reservation\nPriority:         0\nService Account:  default\nNode:             kind-worker/172.18.0.6\nStart Time:       Fri, 25 Dec 2026 20:25:35 +0000\nLabels:           io.kompose.service=user\n                  pod-template-hash=66d5d6f874\nAnnotations:      kompose.cmd: kompose convert\n                  kompose.version: 1.22.0 (955b78124)\n                  sidecar.istio.io/statsInclusionPrefixes:\n                    cluster.outbound,cluster_manager,listener_manager,http_mixer_filter,tcp_mixer_filter,server,cluster.xds-grp,listener,connection_manager\n                  sidecar.istio.io/statsInclusionRegexps: http.*\nStatus:           Running\nIP:               10.244.1.33\nIPs:\n  IP:           10.244.1.33\nControlled By:  ReplicaSet/user-66d5d6f874\nContainers:\n  hotel-reserv-user:\n    Container ID:  containerd://d00ead534fb7b2068f0ba7941b0a739890d08bbacdbba3e3d46b59f6fb4d2c25\n    Image:         yinfangchen/hotelreservation:latest\n    Image ID:      docker.io/yinfangchen/hotelreservation@sha256:c46c018d412ab466c4cb3ae93b1aaf1a373968e2fafc2767f15539f50cd1683a\n    Port:          8086/TCP\n    Host Port:     0/TCP\n    Command:\n      user\n    State:          Running\n      Started:      Fri, 25 Dec 2026 20:26:26 +0000\n    Last State:     Terminated\n      Reason:       Error\n      Exit Code:    2\n      Started:      Fri, 25 Dec 2026 20:26:04 +0000\n      Finished:     Fri, 25 Dec 2026 20:26:24 +0000\n    Ready:          True\n    Restart Count:  1\n    Limits:\n      cpu:  1\n    Requests:\n      cpu:  100m\n    Environment:\n      JAEGER_SAMPLE_RATIO:  1\n    Mounts:\n      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access-6qt5h (ro)\nConditions:\n  Type                        Status\n  PodReadyToStartContainers   True \n  Initialized                 True \n  Ready                       True \n  ContainersReady             True \n  PodScheduled                True \nVolumes:\n  kube-api-access-6qt5h:\n    Type:                    Projected (a volume that contains injected data from multiple sources)\n    TokenExpirationSeconds:  3607\n    ConfigMapName:           kube-root-ca.crt\n    Optional:                false\n    DownwardAPI:             true\nQoS Class:                   Burstable\nNode-Selectors:              <none>\nTolerations:                 node.kubernetes.io/not-ready:NoExecute op=Exists for 300s\n                             node.kubernetes.io/unreachable:NoExecute op=Exists for 300s\nEvents:\n  Type    Reason     Age                From               Message\n  ----    ------     ----               ----               -------\n  Normal  Scheduled  11m                default-scheduler  Successfully assigned test-hotel-reservation/user-66d5d6f874-99f29 to kind-worker\n  Normal  Pulling    11m                kubelet            spec.containers{hotel-reserv-user}: Pulling image \"yinfangchen/hotelreservation:latest\"\n  Normal  Pulled     11m                kubelet            spec.containers{hotel-reserv-user}: Successfully pulled image \"yinfangchen/hotelreservation:latest\" in 548ms (27.408s including waiting). Image size: 447625452 bytes.\n  Normal  Created    10m (x2 over 11m)  kubelet            spec.containers{hotel-reserv-user}: Created container: hotel-reserv-user\n  Normal  Started    10m (x2 over 11m)  kubelet            spec.containers{hotel-reserv-user}: Started container hotel-reserv-user\n  Normal  Pulled     10m                kubelet            spec.containers{hotel-reserv-user}: Container image \"yinfangchen/hotelreservation:latest\" already present on machine\n"
+        },
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis confirmed: the incident is localized to the `user` path, where the frontend\u2019s CheckUser RPC stalls for ~10s while the user server does essentially no work, and the `user` pod also shows a prior crash/restart with exit code 2. I\u2019ll record this as the root cause.",
+          "tool_calls": [
+            {
+              "name": "submit_final_report",
+              "args": {
+                "root_cause": "The frontend is blocked on the `user` gRPC call: `/user.User/CheckUser` takes about 10,000 ms in the frontend span while the `user` server span completes in ~0.016 ms, so the delay is not due to user-side processing. The `user-66d5d6f874-99f29` pod also had a prior container failure/restart (`Last State: Terminated`, `Reason: Error`, `Exit Code: 2`), indicating instability on the `user` path that matches the request stalls seen at the frontend.",
+                "affected_resources": [
+                  "frontend",
+                  "user",
+                  "user-66d5d6f874-99f29"
+                ],
+                "evidence_summary": "Orcrist reported frontend p95 latency jumping to ~10,004 ms with traffic falling, and highlighted the moved call `frontend -> user` with ~10,001 ms between caller and callee. A slow frontend trace showed the request sequence `frontend -> user -> frontend -> reservation`, with `/user.User/CheckUser` consuming ~10,000.7 ms while the user server span took ~0.0 ms. The `user` pod was Running but had one restart and its previous container exited with code 2. Recent logs showed no additional application errors in the observed window.",
+                "investigation_summary": "I started from the anomaly detector and traced the frontend latency spike to the `user` RPC. I then inspected a representative slow trace to pinpoint where the delay occurred, checked the `user` pod status for crashes/restarts, and reviewed recent logs/metrics. The evidence consistently showed the frontend waiting on `user`, with no meaningful work performed inside the user handler, and a prior container error on the user pod.",
+                "detection": true,
+                "localization": [
+                  "user"
+                ]
+              },
+              "id": "call_2dc0b229ca1f4eb79a6036bf00303b23",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Final report submitted successfully."
+        }
+      ]
+    }
+  ],
+  "final_report": {
+    "root_cause": "The frontend is blocked on the `user` gRPC call: `/user.User/CheckUser` takes about 10,000 ms in the frontend span while the `user` server span completes in ~0.016 ms, so the delay is not due to user-side processing. The `user-66d5d6f874-99f29` pod also had a prior container failure/restart (`Last State: Terminated`, `Reason: Error`, `Exit Code: 2`), indicating instability on the `user` path that matches the request stalls seen at the frontend.",
+    "affected_resources": [
+      "frontend",
+      "user",
+      "user-66d5d6f874-99f29"
+    ],
+    "evidence_summary": "Orcrist reported frontend p95 latency jumping to ~10,004 ms with traffic falling, and highlighted the moved call `frontend -> user` with ~10,001 ms between caller and callee. A slow frontend trace showed the request sequence `frontend -> user -> frontend -> reservation`, with `/user.User/CheckUser` consuming ~10,000.7 ms while the user server span took ~0.0 ms. The `user` pod was Running but had one restart and its previous container exited with code 2. Recent logs showed no additional application errors in the observed window.",
+    "investigation_summary": "I started from the anomaly detector and traced the frontend latency spike to the `user` RPC. I then inspected a representative slow trace to pinpoint where the delay occurred, checked the `user` pod status for crashes/restarts, and reviewed recent logs/metrics. The evidence consistently showed the frontend waiting on `user`, with no meaningful work performed inside the user handler, and a prior container error on the user pod.",
+    "detection": true,
+    "localization": [
+      "user"
+    ]
+  },
+  "prompts_config": {},
+  "info_graph": {
+    "app": "hotel",
+    "ranking": [
+      {
+        "service": "geo",
+        "rank": 1,
+        "degree": 1.49,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798230960.0,
+        "features": [
+          {
+            "feature": "mem_rss",
+            "share": 0.561,
+            "direction": "down",
+            "observed": -0.4883,
+            "expected": -0.1198,
+            "unit": "MiB/step",
+            "normal": [
+              -0.7187,
+              0.3706
+            ]
+          },
+          {
+            "feature": "mem_working_set",
+            "share": 0.147,
+            "direction": "up",
+            "observed": 0.0625,
+            "expected": -0.1217,
+            "unit": "MiB/step",
+            "normal": [
+              -0.6881,
+              0.3417
+            ]
+          },
+          {
+            "feature": "cpu_system",
+            "share": 0.088,
+            "direction": "up",
+            "observed": 1.639,
+            "expected": 1.297,
+            "unit": "mC",
+            "normal": [
+              0.8557,
+              1.842
+            ]
+          }
+        ]
+      },
+      {
+        "service": "user",
+        "rank": 2,
+        "degree": 1.32,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798230930.0,
+        "features": [
+          {
+            "feature": "calls_in",
+            "share": 0.174,
+            "direction": "up",
+            "observed": 1.233,
+            "expected": 0.7564,
+            "unit": "calls/s",
+            "normal": [
+              0.3418,
+              1.299
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.134,
+            "direction": "down",
+            "observed": 2.754,
+            "expected": 3.529,
+            "unit": "pkt/s",
+            "normal": [
+              2.397,
+              5.039
+            ]
+          },
+          {
+            "feature": "mem_rss",
+            "share": 0.132,
+            "direction": "up",
+            "observed": 0.06641,
+            "expected": -0.01165,
+            "unit": "MiB/step",
+            "normal": [
+              -0.1387,
+              0.1126
+            ]
+          }
+        ]
+      },
+      {
+        "service": "search",
+        "rank": 3,
+        "degree": 0.63,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "reservation",
+        "rank": 4,
+        "degree": 0.61,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "frontend",
+        "rank": 5,
+        "degree": 0.52,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "rate",
+        "rank": 6,
+        "degree": 0.48,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "memcached-profile",
+        "rank": 7,
+        "degree": 0.46,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "profile",
+        "rank": 8,
+        "degree": 0.41,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "memcached-reserve",
+        "rank": 9,
+        "degree": 0.37,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "memcached-rate",
+        "rank": 10,
+        "degree": 0.34,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "mongodb-user",
+        "rank": 11,
+        "degree": 0.26,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "mongodb-profile",
+        "rank": 12,
+        "degree": 0.15,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "recommendation",
+        "rank": 13,
+        "degree": 0.13,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "mongodb-recommendation",
+        "rank": 14,
+        "degree": 0.11,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "mongodb-geo",
+        "rank": 15,
+        "degree": 0.09,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "mongodb-rate",
+        "rank": 16,
+        "degree": 0.07,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "mongodb-reservation",
+        "rank": 17,
+        "degree": 0.06,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      }
+    ],
+    "graph": {
+      "t_alarm": 1798230930.0,
+      "t_snap": 1798230960.0,
+      "t_normal": [
+        1798230570.0,
+        1798230870.0
+      ],
+      "alarm": true,
+      "entry": "frontend",
+      "impact": {
+        "rps": 8.8667,
+        "p95_ms": 10003.848,
+        "slow": 0.1203,
+        "errors": 0.0,
+        "failed": 0.0,
+        "rps_normal": 49.94,
+        "p95_ms_normal": 3.5139,
+        "slow_normal": 0.0005,
+        "errors_normal": 0.0,
+        "failed_normal": 0.0
+      },
+      "origins": {},
+      "nodes": {
+        "geo": {
+          "kind": "Service",
+          "description": "Finds the hotels closest to a location.",
+          "why": [
+            "Orcrist #1"
+          ],
+          "rank": 1,
+          "degree": 1.49,
+          "in_alarm": true,
+          "since": 1798230960.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "mem_rss",
+              "share": 0.561,
+              "direction": "down",
+              "observed": -0.4883,
+              "expected": -0.1198,
+              "unit": "MiB/step",
+              "normal": [
+                -0.7187,
+                0.3706
+              ]
+            },
+            {
+              "feature": "mem_working_set",
+              "share": 0.147,
+              "direction": "up",
+              "observed": 0.0625,
+              "expected": -0.1217,
+              "unit": "MiB/step",
+              "normal": [
+                -0.6881,
+                0.3417
+              ]
+            },
+            {
+              "feature": "cpu_system",
+              "share": 0.088,
+              "direction": "up",
+              "observed": 1.639,
+              "expected": 1.297,
+              "unit": "mC",
+              "normal": [
+                0.8557,
+                1.842
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 4.4,
+            "p95_ms": 0.164,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 28.9033,
+            "p95_ms_normal": 0.149,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "user": {
+          "kind": "Service",
+          "description": "Checks a user's credentials.",
+          "why": [
+            "Orcrist #2"
+          ],
+          "rank": 2,
+          "degree": 1.32,
+          "in_alarm": true,
+          "since": 1798230930.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "calls_in",
+              "share": 0.174,
+              "direction": "up",
+              "observed": 1.233,
+              "expected": 0.7564,
+              "unit": "calls/s",
+              "normal": [
+                0.3418,
+                1.299
+              ]
+            },
+            {
+              "feature": "rx_packets",
+              "share": 0.134,
+              "direction": "down",
+              "observed": 2.754,
+              "expected": 3.529,
+              "unit": "pkt/s",
+              "normal": [
+                2.397,
+                5.039
+              ]
+            },
+            {
+              "feature": "mem_rss",
+              "share": 0.132,
+              "direction": "up",
+              "observed": 0.06641,
+              "expected": -0.01165,
+              "unit": "MiB/step",
+              "normal": [
+                -0.1387,
+                0.1126
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 1.0667,
+            "p95_ms": 0.024,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 0.41,
+            "p95_ms_normal": 0.0349,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "search": {
+          "kind": "Service",
+          "description": "Finds the hotels near a location for the given dates.",
+          "why": [
+            "neighbour of geo"
+          ],
+          "rank": 3,
+          "degree": 0.63,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": {
+            "rps": 4.4,
+            "p95_ms": 1.798,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 28.9033,
+            "p95_ms_normal": 1.456,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": true,
+          "logs": []
+        },
+        "mongodb-geo": {
+          "kind": "Database",
+          "description": null,
+          "why": [
+            "neighbour of geo"
+          ],
+          "rank": 15,
+          "degree": 0.09,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        },
+        "frontend": {
+          "kind": "Service",
+          "description": "The gateway: takes the HTTP requests (hotel search, recommendations, login, reservations) and calls the services that answer them.",
+          "why": [
+            "neighbour of user"
+          ],
+          "rank": 5,
+          "degree": 0.52,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": {
+            "rps": 8.8667,
+            "p95_ms": 10003.848,
+            "slow": 0.1203,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 49.94,
+            "p95_ms_normal": 3.5139,
+            "slow_normal": 0.0005,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": true,
+          "logs": []
+        },
+        "mongodb-user": {
+          "kind": "Database",
+          "description": null,
+          "why": [
+            "neighbour of user"
+          ],
+          "rank": 11,
+          "degree": 0.26,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        }
+      },
+      "edges": [
+        {
+          "caller": "frontend",
+          "callee": "user",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 1.0667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 10000.6475,
+            "rps_normal": 0.41,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.54
+          }
+        },
+        {
+          "caller": "frontend",
+          "callee": "search",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 4.4,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.5715,
+            "rps_normal": 28.9033,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.441
+          }
+        },
+        {
+          "caller": "search",
+          "callee": "geo",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 4.4,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.5035,
+            "rps_normal": 28.9033,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.402
+          }
+        },
+        {
+          "caller": "geo",
+          "callee": "mongodb-geo",
+          "relation": "USES",
+          "calls": null
+        },
+        {
+          "caller": "user",
+          "callee": "mongodb-user",
+          "relation": "USES",
+          "calls": null
+        }
+      ],
+      "all_calls": [
+        {
+          "caller": "frontend",
+          "callee": "user",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 1.0667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 10000.6475,
+            "rps_normal": 0.41,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.54
+          }
+        },
+        {
+          "caller": "frontend",
+          "callee": "recommendation",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 3.4,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.4955,
+            "rps_normal": 20.6267,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.418
+          }
+        },
+        {
+          "caller": "frontend",
+          "callee": "profile",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 7.8,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.498,
+            "rps_normal": 49.53,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.393
+          }
+        },
+        {
+          "caller": "frontend",
+          "callee": "search",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 4.4,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.5715,
+            "rps_normal": 28.9033,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.441
+          }
+        },
+        {
+          "caller": "frontend",
+          "callee": "reservation",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 4.7333,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.486,
+            "rps_normal": 29.13,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.372
+          }
+        },
+        {
+          "caller": "search",
+          "callee": "geo",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 4.4,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.5035,
+            "rps_normal": 28.9033,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.402
+          }
+        },
+        {
+          "caller": "search",
+          "callee": "rate",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 4.4,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.493,
+            "rps_normal": 28.9033,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.399
+          }
+        },
+        {
+          "caller": "profile",
+          "callee": "memcached-profile",
+          "relation": "USES",
+          "calls": {
+            "rps": 7.8,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.1675,
+            "rps_normal": 49.53,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.129
+          }
+        },
+        {
+          "caller": "rate",
+          "callee": "memcached-rate",
+          "relation": "USES",
+          "calls": {
+            "rps": 4.4,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.181,
+            "rps_normal": 28.9033,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.105
+          }
+        },
+        {
+          "caller": "reservation",
+          "callee": "memcached-reserve",
+          "relation": "USES",
+          "calls": {
+            "rps": 8.8,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.0815,
+            "rps_normal": 57.8067,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.069
+          }
+        }
+      ]
+    },
+    "text": "SNAPSHOT 20:36:00 UTC | detector: in alarm since 20:35:30\nValues below: the last 30 s (20:35:30-20:36:00) against normal (20:29:30-20:34:30)\nDegree: a service's anomaly score divided by its alarm threshold, set on healthy runs (above 1: in alarm). It tells how abnormal the service is, not that it is the cause\nIMPACT at frontend: failed requests 0.0% (normal 0.0%), p95 10004 ms (normal 3.51 ms), requests over 1 s 12.0% (normal 0.1%), 8.87 req/s (before 49.9 req/s). Traffic below is against normal, the change of this load taken out\n\ngeo [service; Orcrist #1]\n  Finds the hotels closest to a location.\n  detector: degree 1.49 (in alarm since 20:36:00)\n    mem_rss -0.488 MiB/step (expected -0.12, normal -0.719-0.371) down, 56% of the score\n    mem_working_set 0.0625 MiB/step (expected -0.122, normal -0.688-0.342) up, 15% of the score\n    cpu_system 1.64 mC (expected 1.3, normal 0.856-1.84) up, 9% of the score\n  requests: traffic 0.9x, p95 0.164 ms (normal 0.149 ms), errors not tagged in its spans\n\nuser [service; Orcrist #2]\n  Checks a user's credentials.\n  detector: degree 1.32 (in alarm since 20:35:30)\n    calls_in 1.23 calls/s (expected 0.756, normal 0.342-1.3) up, 17% of the score\n    rx_packets 2.75 pkt/s (expected 3.53, normal 2.4-5.04) down, 13% of the score\n    mem_rss 0.0664 MiB/step (expected -0.0117, normal -0.139-0.113) up, 13% of the score\n  requests: traffic 14.7x, p95 0.024 ms (normal 0.0349 ms), errors not tagged in its spans\n\nNO SIGNAL OF THEIR OWN\n- search [service; neighbour of geo] degree 0.63, traffic 0.9x, p95 1.8 ms (normal 1.46 ms), errors 0.0% (normal 0.0%)\n- frontend [service; neighbour of user] degree 0.52, traffic 1.0x, p95 10004 ms (normal 3.51 ms), errors 0.0% (normal 0.0%)\n- mongodb-user [database; neighbour of user] degree 0.26, no spans of its own: see the calls it receives\n- mongodb-geo [database; neighbour of geo] degree 0.09, no spans of its own: see the calls it receives\n\nCALLS THAT MOVED (caller -> callee; a service uses a database or cache)\n- frontend -> user: traffic 14.7x, failed 0%, unanswered 0%, time between them 10001 ms (normal 0.54 ms)\n\nOTHER CALLS, as normal: frontend -> search; search -> geo; geo uses mongodb-geo (no calls seen); user uses mongodb-user (no calls seen)"
+  },
+  "architecture": "react_baseline",
+  "langsmith_run_id": "316e4e17-d66f-4d10-8f75-f16ea5a83eac",
+  "experiment_name": "S-Orcrist - ReAct Snapshot B14 - Hotel Reservation - Network delay (test_network_delay_hotel_res__r3_attempt-1)",
+  "agent_id": "S-Orcrist",
+  "agent_configuration_name": "S-Orcrist - ReAct Snapshot B14",
+  "stats": {
+    "run_id": "316e4e17-d66f-4d10-8f75-f16ea5a83eac",
+    "experiment_name": "S-Orcrist - ReAct Snapshot B14 - Hotel Reservation - Network delay (test_network_delay_hotel_res__r3_attempt-1)",
+    "status": "success",
+    "execution_time_seconds": 41.368501,
+    "total_tokens": 29693,
+    "total_cost": 0.017397,
+    "langsmith_url": "https://smith.langchain.com/o/c6e347a7-d8e4-4610-b18c-5a37e9448bb6/projects/p/9d66e647-0a32-4360-8198-97ce7fda45ac/r/316e4e17-d66f-4d10-8f75-f16ea5a83eac?trace_id=316e4e17-d66f-4d10-8f75-f16ea5a83eac&start_time=2026-12-25T20:36:39.148754",
+    "agent_stats": {
+      "format-output": {
+        "total_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+        "runs_count": 1,
+        "execution_time_seconds": 0.000544,
+        "models": []
+      },
+      "tools": {
+        "total_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+        "runs_count": 6,
+        "execution_time_seconds": 13.233608,
+        "models": []
+      },
+      "react-agent": {
+        "total_tokens": 29693,
+        "input_tokens": 25827,
+        "output_tokens": 3866,
+        "cost": 0.017397,
+        "runs_count": 6,
+        "execution_time_seconds": 28.122672,
+        "models": [
+          "gpt-5.4-mini"
+        ]
+      }
+    }
+  },
+  "testbed": {
+    "application_name": [
+      "Hotel Reservation"
+    ],
+    "fault_name": "Network delay",
+    "target_namespace": "test-hotel-reservation",
+    "trace_service_starting_point": "frontend",
+    "rca_tasks_per_iteration": "3",
+    "max_tool_calls": "14",
+    "triage_max_tool_calls": ""
+  },
+  "jaeger_start_us": null,
+  "evaluation": {
+    "detection": true,
+    "localization": true,
+    "localization_any": true,
+    "localization_legacy": true,
+    "blamed_harness": false,
+    "rca_score": 2,
+    "rca_motivation": "The agent correctly focuses on the `user` service and the 10s delay on the user gRPC call, but attributes it to pod instability/container restart rather than the actual injected network latency; it misses the network-delay mechanism that is the true root cause."
+  }
+}

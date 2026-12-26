@@ -1,0 +1,2131 @@
+{
+  "architecture": "hypothesis",
+  "app_name": "Social Network",
+  "app_summary": "A social network with unidirectional follow relationships, implemented with loosely-coupled microservices, communicating with each other via Thrift RPCs. Supported Operations: Create text post (optional media: image, video, shortened URL, user tag), Read post, Read entire user timeline, Receive recommendations on which users to follow, Search database for user or post, Register/Login using user credentials, Follow/Unfollow user",
+  "target_namespace": "test-social-network",
+  "trace_service_starting_point": "nginx-thrift",
+  "problematic_pods": {},
+  "slow_traces": {},
+  "problematic_metrics": {},
+  "problematic_traces": {},
+  "symptoms": [],
+  "triage_analysis": {
+    "tools_stats": {
+      "get_traces": 1,
+      "submit_triage": 1
+    },
+    "message_history": [
+      {
+        "type": "AIMessage",
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "get_traces",
+            "args": {
+              "service_name": "nginx-thrift",
+              "only_errors": true,
+              "min_duration_ms": null,
+              "minutes": 5
+            },
+            "id": "call_bd72c2511e0140ecb45f2de91177f02a",
+            "type": "tool_call"
+          }
+        ]
+      },
+      {
+        "type": "ToolMessage",
+        "content": "{\n  \"service\": \"nginx-thrift\",\n  \"window\": \"14:52:20-14:57:20 UTC (last 5.0 min)\",\n  \"filter\": \"an error\",\n  \"traces_count\": 20,\n  \"groups\": [\n    {\n      \"traces\": \"19 of 20\",\n      \"newest_utc\": \"14:57:20\",\n      \"has_error\": true,\n      \"look_at\": {\n        \"problem\": \"call without answer\",\n        \"service\": \"compose-post-service\",\n        \"operation\": \"compose_creator_client\",\n        \"duration_ms\": 10000.2,\n        \"calls\": \"user-service\",\n        \"reached_callee\": false\n      },\n      \"latency_ms\": {\n        \"median\": 10001.9,\n        \"max\": 10004.2\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> text-service -> media-service -> unique-id-service -> text-service -> user-mention-service -> url-shorten-service\",\n      \"trace_ids\": [\n        \"247b1011af4208d3\",\n        \"6d912c3d3bb76d8b\",\n        \"84bd51e67b6eb783\"\n      ]\n    },\n    {\n      \"traces\": \"1 of 20\",\n      \"newest_utc\": \"14:57:18\",\n      \"has_error\": true,\n      \"look_at\": {\n        \"problem\": \"call without answer\",\n        \"service\": \"nginx-thrift\",\n        \"operation\": \"compose_post_client\",\n        \"duration_ms\": 10000.4,\n        \"calls\": \"compose-post-service\",\n        \"reached_callee\": false\n      },\n      \"latency_ms\": {\n        \"median\": 10001.6,\n        \"max\": 10001.6\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> media-service -> text-service -> unique-id-service -> text-service -> url-shorten-service -> user-mention-service -> url-shorten-service\",\n      \"trace_ids\": [\n        \"65e31d3eb8bee712\"\n      ]\n    }\n  ]\n}"
+      },
+      {
+        "type": "AIMessage",
+        "content": "",
+        "tool_calls": [
+          {
+            "name": "submit_triage",
+            "args": {
+              "rationale": "There is a live fault now: nginx-thrift has 49.6% failed requests and p95 10004 ms, and traces show 10 s calls without answer on the compose-post path. compose-post-service is failing with new error lines \"Failed to connect to user-service\" / \"Failed to connect user-service-client\", has p95 11629 ms, and its calls to user-service are 100% failed and unanswered. user-service is the deepest service explicitly implicated: its metrics disappeared, it served no requests, and it is named in the new error lines; the downstream drops in user-timeline, post-storage, and user-mongodb are consistent symptoms of compose-post not making those calls.",
+              "incident": true,
+              "confidence": "high",
+              "hypotheses": [
+                {
+                  "service": "user-service",
+                  "status": "probable",
+                  "claim": "user-service is unreachable or down: compose-post-service now reports new errors connecting to it, compose-post->user-service calls are 100% failed and unanswered, and user-service itself has disappeared from metrics and serves no requests.",
+                  "alternative": "The fault is in compose-post-service's client pool or threading, which is why it times out before reaching user-service.",
+                  "suggested_tools": [
+                    "get_pods_from_service",
+                    "get_logs",
+                    "get_metrics_range",
+                    "get_traces",
+                    "kubectl_describe"
+                  ],
+                  "investigate_now": true
+                },
+                {
+                  "service": "compose-post-service",
+                  "status": "to_investigate",
+                  "claim": "compose-post-service is heavily degraded with 996 threads, large RSS growth, 39% no-span share, p95 11629 ms, and new timeout/error lines, so it may be the component amplifying the outage.",
+                  "alternative": "compose-post-service is only the symptom of an unreachable user-service, with blocked calls and thread buildup caused by the downstream failure.",
+                  "suggested_tools": [
+                    "get_traces",
+                    "get_logs",
+                    "get_metrics_range",
+                    "get_pods_from_service"
+                  ],
+                  "investigate_now": true
+                },
+                {
+                  "service": "user-mongodb",
+                  "status": "added",
+                  "claim": "user-mongodb is a fact-based candidate because user-service uses it and user-service has stopped producing metrics and requests; a database problem there could make user-service unresponsive even though the detector did not flag it directly.",
+                  "alternative": "user-service itself is the broken component, and user-mongodb is only quiet because its caller stopped reaching it.",
+                  "suggested_tools": [
+                    "get_pods_from_service",
+                    "get_logs",
+                    "get_metrics_range",
+                    "get_dependencies"
+                  ],
+                  "investigate_now": false
+                }
+              ],
+              "discarded": [
+                {
+                  "service": "nginx-thrift",
+                  "reason": "It is the gateway symptom: its failures and 10 s latency are explained by compose-post-service not answering, and the traces place the fault downstream."
+                },
+                {
+                  "service": "post-storage-service",
+                  "reason": "Its calls-in dropped to 0 only because compose-post-service stopped calling it; its own p95 remains normal."
+                },
+                {
+                  "service": "user-timeline-service",
+                  "reason": "It has no incoming calls now because compose-post-service stopped invoking it, while its own latency stays normal."
+                },
+                {
+                  "service": "home-timeline-service",
+                  "reason": "Only a slight traffic drop and no signal of its own; no evidence it is the origin of the compose-post failure."
+                },
+                {
+                  "service": "text-service",
+                  "reason": "It keeps normal traffic and latency; there is no evidence it is failing."
+                },
+                {
+                  "service": "unique-id-service",
+                  "reason": "It keeps normal traffic and latency; there is no evidence it is failing."
+                },
+                {
+                  "service": "media-service",
+                  "reason": "It keeps normal traffic and latency; there is no evidence it is failing."
+                },
+                {
+                  "service": "user-memcached",
+                  "reason": "It has almost no signal of its own and is only a dependency of user-service, with no evidence it is the source of the current outage."
+                }
+              ]
+            },
+            "id": "call_910997cbbb7c4f16a367772632693ca6",
+            "type": "tool_call"
+          }
+        ]
+      },
+      {
+        "type": "ToolMessage",
+        "content": "Triage submitted successfully."
+      }
+    ]
+  },
+  "evidence": "orcrist",
+  "info_graph": {
+    "app": "social",
+    "ranking": [
+      {
+        "service": "user-service",
+        "rank": 1,
+        "degree": 107.57,
+        "in_alarm": true,
+        "rules": [
+          "absent"
+        ],
+        "since": 1798210590.0,
+        "features": []
+      },
+      {
+        "service": "compose-post-service",
+        "rank": 2,
+        "degree": 64.26,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798210590.0,
+        "features": [
+          {
+            "feature": "no_span_share",
+            "share": 0.293,
+            "direction": "up",
+            "observed": 39.02,
+            "expected": 0.0,
+            "unit": "%",
+            "normal": [
+              0.0,
+              0.2212
+            ]
+          },
+          {
+            "feature": "mem_rss",
+            "share": 0.258,
+            "direction": "up",
+            "observed": 31.66,
+            "expected": 0.02216,
+            "unit": "MiB/step",
+            "normal": [
+              -0.202,
+              0.2559
+            ]
+          },
+          {
+            "feature": "threads",
+            "share": 0.257,
+            "direction": "up",
+            "observed": 996.0,
+            "expected": 30.55,
+            "unit": "threads",
+            "normal": [
+              24.6,
+              37.88
+            ]
+          }
+        ]
+      },
+      {
+        "service": "nginx-thrift",
+        "rank": 3,
+        "degree": 21.91,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798210590.0,
+        "features": [
+          {
+            "feature": "net_p95_ms",
+            "share": 0.893,
+            "direction": "up",
+            "observed": 109.9,
+            "expected": 1.349,
+            "unit": "ms",
+            "normal": [
+              0.913,
+              1.884
+            ]
+          },
+          {
+            "feature": "self_p95_ms",
+            "share": 0.047,
+            "direction": "up",
+            "observed": 3.874,
+            "expected": 1.01,
+            "unit": "ms",
+            "normal": [
+              0.6425,
+              1.461
+            ]
+          },
+          {
+            "feature": "net_p50_ms",
+            "share": 0.032,
+            "direction": "up",
+            "observed": 3.251,
+            "expected": 1.046,
+            "unit": "ms",
+            "normal": [
+              0.6727,
+              1.502
+            ]
+          }
+        ]
+      },
+      {
+        "service": "social-graph-service",
+        "rank": 4,
+        "degree": 9.65,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798210620.0,
+        "features": [
+          {
+            "feature": "tx_bytes",
+            "share": 0.408,
+            "direction": "down",
+            "observed": 13.77,
+            "expected": 2583.0,
+            "unit": "B/s",
+            "normal": [
+              2065.0,
+              3230.0
+            ]
+          },
+          {
+            "feature": "rx_bytes",
+            "share": 0.307,
+            "direction": "down",
+            "observed": 27.91,
+            "expected": 2582.0,
+            "unit": "B/s",
+            "normal": [
+              2035.0,
+              3276.0
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.104,
+            "direction": "down",
+            "observed": 0.07249,
+            "expected": 12.47,
+            "unit": "pkt/s",
+            "normal": [
+              9.675,
+              16.0
+            ]
+          }
+        ]
+      },
+      {
+        "service": "user-mongodb",
+        "rank": 5,
+        "degree": 2.78,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798210620.0,
+        "features": [
+          {
+            "feature": "rx_bytes",
+            "share": 0.598,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 11.34,
+            "unit": "B/s",
+            "normal": [
+              8.624,
+              14.83
+            ]
+          },
+          {
+            "feature": "tx_bytes",
+            "share": 0.396,
+            "direction": "down",
+            "observed": 1.798,
+            "expected": 22.89,
+            "unit": "B/s",
+            "normal": [
+              16.03,
+              32.51
+            ]
+          },
+          {
+            "feature": "cpu_system",
+            "share": 0.004,
+            "direction": "down",
+            "observed": 0.2648,
+            "expected": 0.7234,
+            "unit": "mC",
+            "normal": [
+              0.2678,
+              1.343
+            ]
+          }
+        ]
+      },
+      {
+        "service": "post-storage-service",
+        "rank": 6,
+        "degree": 2.16,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798210620.0,
+        "features": [
+          {
+            "feature": "calls_in",
+            "share": 0.853,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 6.176,
+            "unit": "calls/s",
+            "normal": [
+              3.067,
+              11.66
+            ]
+          },
+          {
+            "feature": "rx_bytes",
+            "share": 0.071,
+            "direction": "up",
+            "observed": 160500.0,
+            "expected": 95030.0,
+            "unit": "B/s",
+            "normal": [
+              72960.0,
+              123800.0
+            ]
+          },
+          {
+            "feature": "cpu_system",
+            "share": 0.016,
+            "direction": "down",
+            "observed": 2.653,
+            "expected": 3.593,
+            "unit": "mC",
+            "normal": [
+              2.628,
+              4.813
+            ]
+          }
+        ]
+      },
+      {
+        "service": "home-timeline-redis",
+        "rank": 7,
+        "degree": 1.79,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798210620.0,
+        "features": [
+          {
+            "feature": "rx_bytes",
+            "share": 0.848,
+            "direction": "down",
+            "observed": 1352.0,
+            "expected": 18000.0,
+            "unit": "B/s",
+            "normal": [
+              11920.0,
+              27180.0
+            ]
+          },
+          {
+            "feature": "mem_rss",
+            "share": 0.062,
+            "direction": "down",
+            "observed": -0.1172,
+            "expected": 0.7128,
+            "unit": "MiB/step",
+            "normal": [
+              -0.2471,
+              2.658
+            ]
+          },
+          {
+            "feature": "tx_packets",
+            "share": 0.032,
+            "direction": "down",
+            "observed": 7.713,
+            "expected": 10.39,
+            "unit": "pkt/s",
+            "normal": [
+              8.131,
+              13.22
+            ]
+          }
+        ]
+      },
+      {
+        "service": "user-timeline-service",
+        "rank": 8,
+        "degree": 1.71,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798210620.0,
+        "features": [
+          {
+            "feature": "calls_in",
+            "share": 0.806,
+            "direction": "down",
+            "observed": 0.0,
+            "expected": 4.576,
+            "unit": "calls/s",
+            "normal": [
+              3.294,
+              6.24
+            ]
+          },
+          {
+            "feature": "self_p50_ms",
+            "share": 0.082,
+            "direction": "up",
+            "observed": 0.771,
+            "expected": 0.08469,
+            "unit": "ms",
+            "normal": [
+              0.0,
+              0.3355
+            ]
+          },
+          {
+            "feature": "net_p95_ms",
+            "share": 0.031,
+            "direction": "down",
+            "observed": 0.02702,
+            "expected": 0.3844,
+            "unit": "ms",
+            "normal": [
+              0.1128,
+              0.7224
+            ]
+          }
+        ]
+      },
+      {
+        "service": "post-storage-mongodb",
+        "rank": 9,
+        "degree": 1.2,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798210620.0,
+        "features": [
+          {
+            "feature": "rx_bytes",
+            "share": 0.585,
+            "direction": "down",
+            "observed": 945.8,
+            "expected": 8727.0,
+            "unit": "B/s",
+            "normal": [
+              6286.0,
+              12120.0
+            ]
+          },
+          {
+            "feature": "tx_packets",
+            "share": 0.191,
+            "direction": "down",
+            "observed": 3.53,
+            "expected": 10.0,
+            "unit": "pkt/s",
+            "normal": [
+              7.541,
+              13.18
+            ]
+          },
+          {
+            "feature": "rx_packets",
+            "share": 0.1,
+            "direction": "down",
+            "observed": 6.82,
+            "expected": 13.94,
+            "unit": "pkt/s",
+            "normal": [
+              11.08,
+              17.49
+            ]
+          }
+        ]
+      },
+      {
+        "service": "media-frontend",
+        "rank": 10,
+        "degree": 1.0,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "home-timeline-service",
+        "rank": 11,
+        "degree": 0.89,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "url-shorten-service",
+        "rank": 12,
+        "degree": 0.84,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-timeline-mongodb",
+        "rank": 13,
+        "degree": 0.82,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-timeline-redis",
+        "rank": 14,
+        "degree": 0.77,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "text-service",
+        "rank": 15,
+        "degree": 0.77,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "social-graph-redis",
+        "rank": 16,
+        "degree": 0.65,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "unique-id-service",
+        "rank": 17,
+        "degree": 0.65,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "post-storage-memcached",
+        "rank": 18,
+        "degree": 0.51,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-service",
+        "rank": 19,
+        "degree": 0.46,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-mention-service",
+        "rank": 20,
+        "degree": 0.33,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-memcached",
+        "rank": 21,
+        "degree": 0.12,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "url-shorten-mongodb",
+        "rank": 22,
+        "degree": 0.12,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "social-graph-mongodb",
+        "rank": 23,
+        "degree": 0.1,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-mongodb",
+        "rank": 24,
+        "degree": 0.09,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-memcached",
+        "rank": 25,
+        "degree": 0.03,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "url-shorten-memcached",
+        "rank": 26,
+        "degree": 0.01,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      }
+    ],
+    "graph": {
+      "t_alarm": 1798210590.0,
+      "t_snap": 1798210620.0,
+      "t_normal": [
+        1798210260.0,
+        1798210530.0
+      ],
+      "alarm": true,
+      "entry": "nginx-thrift",
+      "impact": {
+        "rps": 26.1111,
+        "p95_ms": 10004.0107,
+        "slow": 0.5255,
+        "errors": 0.4957,
+        "failed": 0.4957,
+        "rps_normal": 124.7037,
+        "p95_ms_normal": 6.6179,
+        "slow_normal": 0.0,
+        "errors_normal": 0.0,
+        "failed_normal": 0.0
+      },
+      "origins": {
+        "compose-post-service": 0.6581740976645435,
+        "user-service": 0.3375796178343949,
+        "nginx-thrift": 0.006369426751592357
+      },
+      "nodes": {
+        "user-service": {
+          "kind": "Service",
+          "description": "Registers users, logs them in and gives the author of a new post.",
+          "why": [
+            "Orcrist #1",
+            "34% of the failed requests start here",
+            "named in the new error lines of compose-post-service"
+          ],
+          "rank": 1,
+          "degree": 107.57,
+          "in_alarm": true,
+          "since": 1798210590.0,
+          "rules": [
+            "absent"
+          ],
+          "features": [],
+          "spans": {
+            "rps": 0.0,
+            "p95_ms": null,
+            "slow": null,
+            "errors": null,
+            "failed": null,
+            "rps_normal": 62.8889,
+            "p95_ms_normal": 0.007,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "compose-post-service": {
+          "kind": "Service",
+          "description": "Builds a new post from its parts, stores it and adds it to the timelines.",
+          "why": [
+            "Orcrist #2",
+            "66% of the failed requests start here",
+            "new error lines"
+          ],
+          "rank": 2,
+          "degree": 64.26,
+          "in_alarm": true,
+          "since": 1798210590.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "no_span_share",
+              "share": 0.293,
+              "direction": "up",
+              "observed": 39.02,
+              "expected": 0.0,
+              "unit": "%",
+              "normal": [
+                0.0,
+                0.2212
+              ]
+            },
+            {
+              "feature": "mem_rss",
+              "share": 0.258,
+              "direction": "up",
+              "observed": 31.66,
+              "expected": 0.02216,
+              "unit": "MiB/step",
+              "normal": [
+                -0.202,
+                0.2559
+              ]
+            },
+            {
+              "feature": "threads",
+              "share": 0.257,
+              "direction": "up",
+              "observed": 996.0,
+              "expected": 30.55,
+              "unit": "threads",
+              "normal": [
+                24.6,
+                37.88
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 8.3889,
+            "p95_ms": 11628.619,
+            "slow": 1.0,
+            "errors": 0.0,
+            "failed": 0.9433,
+            "rps_normal": 62.8889,
+            "p95_ms_normal": 5.43,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": [
+            {
+              "count": 89,
+              "level": "warning",
+              "example": "ClientPool pop timeout",
+              "named": []
+            },
+            {
+              "count": 89,
+              "level": "error",
+              "example": "Failed to connect to user-service",
+              "named": [
+                "user-service"
+              ]
+            },
+            {
+              "count": 54,
+              "level": "error",
+              "example": "Failed to connect user-service-client",
+              "named": []
+            }
+          ]
+        },
+        "nginx-thrift": {
+          "kind": "Service",
+          "description": "The gateway: takes the HTTP requests (compose a post, read the timelines, user actions) and calls the services that answer them.",
+          "why": [
+            "Orcrist #3",
+            "new error lines"
+          ],
+          "rank": 3,
+          "degree": 21.91,
+          "in_alarm": true,
+          "since": 1798210590.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "net_p95_ms",
+              "share": 0.893,
+              "direction": "up",
+              "observed": 109.9,
+              "expected": 1.349,
+              "unit": "ms",
+              "normal": [
+                0.913,
+                1.884
+              ]
+            },
+            {
+              "feature": "self_p95_ms",
+              "share": 0.047,
+              "direction": "up",
+              "observed": 3.874,
+              "expected": 1.01,
+              "unit": "ms",
+              "normal": [
+                0.6425,
+                1.461
+              ]
+            },
+            {
+              "feature": "net_p50_ms",
+              "share": 0.032,
+              "direction": "up",
+              "observed": 3.251,
+              "expected": 1.046,
+              "unit": "ms",
+              "normal": [
+                0.6727,
+                1.502
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 26.1111,
+            "p95_ms": 10004.0107,
+            "slow": 0.5255,
+            "errors": 0.4957,
+            "failed": 0.4957,
+            "rps_normal": 124.7037,
+            "p95_ms_normal": 6.6179,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": true,
+          "logs": [
+            {
+              "count": 604,
+              "level": "error",
+              "example": "ComposePost(): compost_post failure: /usr/local/openresty/lualib/thrift/Thrift.lua:37: TTransportException:0: Default (unknown), client: 10.244.1.44, server: localhost, request: \"POST http://localhost",
+              "named": []
+            },
+            {
+              "count": 604,
+              "level": "error",
+              "example": "lua tcp socket read timed out, client: 10.244.1.44, server: localhost, request: \"POST http://localhost:8080/wrk2-api/post/compose HTTP/1.1\", host: \"10.96.80.176:8080\"",
+              "named": []
+            },
+            {
+              "count": 44,
+              "level": "error",
+              "example": "ComposePost(): compost_post failure: connect() failed: Connection refused, client: 10.244.1.44, server: localhost, request: \"POST http://localhost:8080/wrk2-api/post/compose HTTP/1.1\", host: \"10.96.80",
+              "named": []
+            }
+          ]
+        },
+        "text-service": {
+          "kind": "Service",
+          "description": "Processes the text of a new post: resolves its @mentions and shortens its URLs.",
+          "why": [
+            "neighbour of compose-post-service"
+          ],
+          "rank": 15,
+          "degree": 0.77,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": {
+            "rps": 13.7222,
+            "p95_ms": 1.7048,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.9433,
+            "rps_normal": 62.8889,
+            "p95_ms_normal": 1.573,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "post-storage-service": {
+          "kind": "Service",
+          "description": "Stores posts and reads them back.",
+          "why": [
+            "neighbour of compose-post-service"
+          ],
+          "rank": 6,
+          "degree": 2.16,
+          "in_alarm": true,
+          "since": 1798210620.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "calls_in",
+              "share": 0.853,
+              "direction": "down",
+              "observed": 0.0,
+              "expected": 6.176,
+              "unit": "calls/s",
+              "normal": [
+                3.067,
+                11.66
+              ]
+            },
+            {
+              "feature": "rx_bytes",
+              "share": 0.071,
+              "direction": "up",
+              "observed": 160500.0,
+              "expected": 95030.0,
+              "unit": "B/s",
+              "normal": [
+                72960.0,
+                123800.0
+              ]
+            },
+            {
+              "feature": "cpu_system",
+              "share": 0.016,
+              "direction": "down",
+              "observed": 2.653,
+              "expected": 3.593,
+              "unit": "mC",
+              "normal": [
+                2.628,
+                4.813
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 12.3889,
+            "p95_ms": 2.0497,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 124.7099,
+            "p95_ms_normal": 1.8239,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "user-timeline-service": {
+          "kind": "Service",
+          "description": "Keeps the posts each user wrote: adds new ones and reads them back.",
+          "why": [
+            "neighbour of compose-post-service, nginx-thrift"
+          ],
+          "rank": 8,
+          "degree": 1.71,
+          "in_alarm": true,
+          "since": 1798210620.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "calls_in",
+              "share": 0.806,
+              "direction": "down",
+              "observed": 0.0,
+              "expected": 4.576,
+              "unit": "calls/s",
+              "normal": [
+                3.294,
+                6.24
+              ]
+            },
+            {
+              "feature": "self_p50_ms",
+              "share": 0.082,
+              "direction": "up",
+              "observed": 0.771,
+              "expected": 0.08469,
+              "unit": "ms",
+              "normal": [
+                0.0,
+                0.3355
+              ]
+            },
+            {
+              "feature": "net_p95_ms",
+              "share": 0.031,
+              "direction": "down",
+              "observed": 0.02702,
+              "expected": 0.3844,
+              "unit": "ms",
+              "normal": [
+                0.1128,
+                0.7224
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 4.6111,
+            "p95_ms": 2.0505,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 84.0432,
+            "p95_ms_normal": 1.258,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "unique-id-service": {
+          "kind": "Service",
+          "description": "Generates the id of a new post.",
+          "why": [
+            "neighbour of compose-post-service"
+          ],
+          "rank": 17,
+          "degree": 0.65,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": {
+            "rps": 13.7222,
+            "p95_ms": 0.02,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.9433,
+            "rps_normal": 62.8889,
+            "p95_ms_normal": 0.016,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "home-timeline-service": {
+          "kind": "Service",
+          "description": "Keeps each user's home timeline: adds a new post to the followers' timelines and reads them back.",
+          "why": [
+            "neighbour of compose-post-service, nginx-thrift"
+          ],
+          "rank": 11,
+          "degree": 0.89,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": {
+            "rps": 7.7778,
+            "p95_ms": 2.7465,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 103.5556,
+            "p95_ms_normal": 2.4512,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "media-service": {
+          "kind": "Service",
+          "description": "Builds the media part of a new post.",
+          "why": [
+            "neighbour of compose-post-service"
+          ],
+          "rank": 19,
+          "degree": 0.46,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": {
+            "rps": 13.7222,
+            "p95_ms": 0.0077,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.9433,
+            "rps_normal": 62.8889,
+            "p95_ms_normal": 0.007,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "user-memcached": {
+          "kind": "Cache",
+          "description": null,
+          "why": [
+            "neighbour of user-service"
+          ],
+          "rank": 25,
+          "degree": 0.03,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        },
+        "user-mongodb": {
+          "kind": "Database",
+          "description": null,
+          "why": [
+            "neighbour of user-service"
+          ],
+          "rank": 5,
+          "degree": 2.78,
+          "in_alarm": true,
+          "since": 1798210620.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "rx_bytes",
+              "share": 0.598,
+              "direction": "down",
+              "observed": 0.0,
+              "expected": 11.34,
+              "unit": "B/s",
+              "normal": [
+                8.624,
+                14.83
+              ]
+            },
+            {
+              "feature": "tx_bytes",
+              "share": 0.396,
+              "direction": "down",
+              "observed": 1.798,
+              "expected": 22.89,
+              "unit": "B/s",
+              "normal": [
+                16.03,
+                32.51
+              ]
+            },
+            {
+              "feature": "cpu_system",
+              "share": 0.004,
+              "direction": "down",
+              "observed": 0.2648,
+              "expected": 0.7234,
+              "unit": "mC",
+              "normal": [
+                0.2678,
+                1.343
+              ]
+            }
+          ],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        }
+      },
+      "edges": [
+        {
+          "caller": "nginx-thrift",
+          "callee": "compose-post-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 13.6667,
+            "failed": 0.3902,
+            "unanswered": 0.3902,
+            "net_ms": 0.0,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.359
+          }
+        },
+        {
+          "caller": "nginx-thrift",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 7.7778,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 2.704,
+            "rps_normal": 40.6667,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 2.6865
+          }
+        },
+        {
+          "caller": "nginx-thrift",
+          "callee": "user-timeline-service",
+          "relation": "CALLS",
+          "calls": null
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 8.3889,
+            "failed": 1.0,
+            "unanswered": 1.0,
+            "net_ms": null,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.219
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.135
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.147
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "text-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 13.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.296,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.268
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "media-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 13.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.218,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.203
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "unique-id-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 13.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.251,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.199
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.161
+          }
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": null
+        },
+        {
+          "caller": "user-timeline-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": null
+        },
+        {
+          "caller": "user-service",
+          "callee": "user-mongodb",
+          "relation": "USES",
+          "calls": null
+        },
+        {
+          "caller": "user-service",
+          "callee": "user-memcached",
+          "relation": "USES",
+          "calls": null
+        }
+      ],
+      "all_calls": [
+        {
+          "caller": "nginx-thrift",
+          "callee": "compose-post-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 13.6667,
+            "failed": 0.3902,
+            "unanswered": 0.3902,
+            "net_ms": 0.0,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.359
+          }
+        },
+        {
+          "caller": "nginx-thrift",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 7.7778,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 2.704,
+            "rps_normal": 40.6667,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 2.6865
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 8.3889,
+            "failed": 1.0,
+            "unanswered": 1.0,
+            "net_ms": null,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.219
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.135
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.147
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "text-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 13.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.296,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.268
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "media-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 13.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.218,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.203
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "unique-id-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 13.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.251,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.199
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.161
+          }
+        },
+        {
+          "caller": "text-service",
+          "callee": "user-mention-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 13.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.224,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.164
+          }
+        },
+        {
+          "caller": "text-service",
+          "callee": "url-shorten-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 13.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.285,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.238
+          }
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "social-graph-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.135
+          }
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "home-timeline-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 7.7778,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.2035,
+            "rps_normal": 103.5556,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.283
+          }
+        },
+        {
+          "caller": "post-storage-service",
+          "callee": "post-storage-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 2.7778,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.5005,
+            "rps_normal": 84.0864,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.367
+          }
+        },
+        {
+          "caller": "post-storage-service",
+          "callee": "post-storage-memcached",
+          "relation": "USES",
+          "calls": {
+            "rps": 11.6667,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.4725,
+            "rps_normal": 62.0494,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.4
+          }
+        },
+        {
+          "caller": "social-graph-service",
+          "callee": "social-graph-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 0.0,
+            "failed": null,
+            "unanswered": null,
+            "net_ms": null,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.144
+          }
+        },
+        {
+          "caller": "url-shorten-service",
+          "callee": "url-shorten-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 13.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.398,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.3765
+          }
+        },
+        {
+          "caller": "user-timeline-service",
+          "callee": "user-timeline-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 3.9444,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.013,
+            "rps_normal": 83.1914,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.332
+          }
+        },
+        {
+          "caller": "user-timeline-service",
+          "callee": "user-timeline-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 8.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.161,
+            "rps_normal": 104.1852,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.126
+          }
+        },
+        {
+          "caller": "user-mention-service",
+          "callee": "user-memcached",
+          "relation": "USES",
+          "calls": {
+            "rps": 13.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.365,
+            "rps_normal": 62.8889,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.302
+          }
+        }
+      ]
+    },
+    "text": "SNAPSHOT 14:57:00 UTC | detector: in alarm since 14:56:30\nValues below: the last 30 s (14:56:30-14:57:00) against normal (14:51:00-14:55:30)\nDegree: a service's anomaly score divided by its alarm threshold, set on healthy runs (above 1: in alarm). It tells how abnormal the service is, not that it is the cause\nIMPACT at nginx-thrift: failed requests 49.6% (normal 0.0%), p95 10004 ms (normal 6.62 ms), requests over 1 s 52.5% (normal 0.0%), 26.1 req/s (before 125 req/s). Traffic below is against normal, the change of this load taken out\n\nuser-service [service; Orcrist #1; 34% of the failed requests start here; named in the new error lines of compose-post-service]\n  Registers users, logs them in and gives the author of a new post.\n  detector: degree 108 (in alarm since 14:56:30), its metrics disappeared\n  requests: traffic 0.0x, no requests served (p95 normal 0.007 ms), errors not tagged in its spans\n\ncompose-post-service [service; Orcrist #2; 66% of the failed requests start here; new error lines]\n  Builds a new post from its parts, stores it and adds it to the timelines.\n  detector: degree 64.3 (in alarm since 14:56:30)\n    no_span_share 39 % (expected 0, normal 0-0.221) up, 29% of the score\n    mem_rss 31.7 MiB/step (expected 0.0222, normal -0.202-0.256) up, 26% of the score\n    threads 996 threads (expected 30.6, normal 24.6-37.9) up, 26% of the score\n  requests: traffic 0.6x, p95 11629 ms (normal 5.43 ms), errors not tagged in its spans\n  new warning line x89: ClientPool pop timeout\n  new error line x89: Failed to connect to user-service\n  new error line x54: Failed to connect user-service-client\n\nnginx-thrift [service; Orcrist #3; new error lines]\n  The gateway: takes the HTTP requests (compose a post, read the timelines, user actions) and calls the services that answer them.\n  detector: degree 21.9 (in alarm since 14:56:30)\n    net_p95_ms 110 ms (expected 1.35, normal 0.913-1.88) up, 89% of the score\n    self_p95_ms 3.87 ms (expected 1.01, normal 0.642-1.46) up, 5% of the score\n    net_p50_ms 3.25 ms (expected 1.05, normal 0.673-1.5) up, 3% of the score\n  requests: traffic 1.0x, p95 10004 ms (normal 6.62 ms), errors 49.6% (normal 0.0%)\n  new error line x604: ComposePost(): compost_post failure: /usr/local/openresty/lualib/thrift/Thrift.lua:37: TTransportException:0: Default (unknown), client: 10.244.1.44, server: localhost, request: \"POST http://localhost\n  new error line x604: lua tcp socket read timed out, client: 10.244.1.44, server: localhost, request: \"POST http://localhost:8080/wrk2-api/post/compose HTTP/1.1\", host: \"10.96.80.176:8080\"\n  new error line x44: ComposePost(): compost_post failure: connect() failed: Connection refused, client: 10.244.1.44, server: localhost, request: \"POST http://localhost:8080/wrk2-api/post/compose HTTP/1.1\", host: \"10.96.80\n\npost-storage-service [service; neighbour of compose-post-service]\n  Stores posts and reads them back.\n  detector: degree 2.16 (in alarm since 14:57:00)\n    calls_in 0 calls/s (expected 6.18, normal 3.07-11.7) down, 85% of the score\n    rx_bytes 160500 B/s (expected 95030, normal 72960-123800) up, 7% of the score\n    cpu_system 2.65 mC (expected 3.59, normal 2.63-4.81) down, 2% of the score\n  requests: traffic 0.5x, p95 2.05 ms (normal 1.82 ms), errors not tagged in its spans\n\nuser-timeline-service [service; neighbour of compose-post-service, nginx-thrift]\n  Keeps the posts each user wrote: adds new ones and reads them back.\n  detector: degree 1.71 (in alarm since 14:57:00)\n    calls_in 0 calls/s (expected 4.58, normal 3.29-6.24) down, 81% of the score\n    self_p50_ms 0.771 ms (expected 0.0847, normal 0-0.336) up, 8% of the score\n    net_p95_ms 0.027 ms (expected 0.384, normal 0.113-0.722) down, 3% of the score\n  requests: traffic 0.3x, p95 2.05 ms (normal 1.26 ms), errors not tagged in its spans\n\nuser-mongodb [database; neighbour of user-service]\n  detector: degree 2.78 (in alarm since 14:57:00)\n    rx_bytes 0 B/s (expected 11.3, normal 8.62-14.8) down, 60% of the score\n    tx_bytes 1.8 B/s (expected 22.9, normal 16-32.5) down, 40% of the score\n    cpu_system 0.265 mC (expected 0.723, normal 0.268-1.34) down, 0% of the score\n  requests: no spans of its own: see the calls it receives\n\nNO SIGNAL OF THEIR OWN\n- home-timeline-service [service; neighbour of compose-post-service, nginx-thrift] degree 0.89, traffic 0.4x, p95 2.75 ms (normal 2.45 ms), errors not tagged in its spans\n- text-service [service; neighbour of compose-post-service] degree 0.77, traffic 1.0x, p95 1.7 ms (normal 1.57 ms), errors not tagged in its spans\n- unique-id-service [service; neighbour of compose-post-service] degree 0.65, traffic 1.0x, p95 0.02 ms (normal 0.016 ms), errors not tagged in its spans\n- media-service [service; neighbour of compose-post-service] degree 0.46, traffic 1.0x, p95 0.0077 ms (normal 0.007 ms), errors not tagged in its spans\n- user-memcached [cache; neighbour of user-service] degree 0.03, no spans of its own: see the calls it receives\n\nCALLS THAT MOVED (caller -> callee; a service uses a database or cache)\n- nginx-thrift -> compose-post-service: traffic 1.0x, failed 39%, unanswered 39%, time between them 0 ms (normal 0.359 ms)\n- compose-post-service -> user-service: traffic 0.6x, failed 100%, unanswered 100%, no call answered\n- compose-post-service -> home-timeline-service: no calls (normal 62.9 req/s)\n- compose-post-service -> user-timeline-service: no calls (normal 62.9 req/s)\n- compose-post-service -> post-storage-service: no calls (normal 62.9 req/s)\n\nOTHER CALLS, as normal: nginx-thrift -> home-timeline-service; nginx-thrift -> user-timeline-service (no calls seen); compose-post-service -> text-service; compose-post-service -> media-service; compose-post-service -> unique-id-service; home-timeline-service -> post-storage-service (no calls seen); user-timeline-service -> post-storage-service (no calls seen); user-service uses user-mongodb (no calls seen); user-service uses user-memcached (no calls seen)"
+  },
+  "triage_decision": {
+    "rationale": "There is a live fault now: nginx-thrift has 49.6% failed requests and p95 10004 ms, and traces show 10 s calls without answer on the compose-post path. compose-post-service is failing with new error lines \"Failed to connect to user-service\" / \"Failed to connect user-service-client\", has p95 11629 ms, and its calls to user-service are 100% failed and unanswered. user-service is the deepest service explicitly implicated: its metrics disappeared, it served no requests, and it is named in the new error lines; the downstream drops in user-timeline, post-storage, and user-mongodb are consistent symptoms of compose-post not making those calls.",
+    "incident": true,
+    "confidence": "high",
+    "hypotheses": [
+      {
+        "service": "user-service",
+        "status": "probable",
+        "claim": "user-service is unreachable or down: compose-post-service now reports new errors connecting to it, compose-post->user-service calls are 100% failed and unanswered, and user-service itself has disappeared from metrics and serves no requests.",
+        "alternative": "The fault is in compose-post-service's client pool or threading, which is why it times out before reaching user-service.",
+        "suggested_tools": [
+          "get_pods_from_service",
+          "get_logs",
+          "get_metrics_range",
+          "get_traces",
+          "kubectl_describe"
+        ],
+        "investigate_now": true
+      },
+      {
+        "service": "compose-post-service",
+        "status": "to_investigate",
+        "claim": "compose-post-service is heavily degraded with 996 threads, large RSS growth, 39% no-span share, p95 11629 ms, and new timeout/error lines, so it may be the component amplifying the outage.",
+        "alternative": "compose-post-service is only the symptom of an unreachable user-service, with blocked calls and thread buildup caused by the downstream failure.",
+        "suggested_tools": [
+          "get_traces",
+          "get_logs",
+          "get_metrics_range",
+          "get_pods_from_service"
+        ],
+        "investigate_now": true
+      },
+      {
+        "service": "user-mongodb",
+        "status": "added",
+        "claim": "user-mongodb is a fact-based candidate because user-service uses it and user-service has stopped producing metrics and requests; a database problem there could make user-service unresponsive even though the detector did not flag it directly.",
+        "alternative": "user-service itself is the broken component, and user-mongodb is only quiet because its caller stopped reaching it.",
+        "suggested_tools": [
+          "get_pods_from_service",
+          "get_logs",
+          "get_metrics_range",
+          "get_dependencies"
+        ],
+        "investigate_now": false
+      }
+    ],
+    "discarded": [
+      {
+        "service": "nginx-thrift",
+        "reason": "It is the gateway symptom: its failures and 10 s latency are explained by compose-post-service not answering, and the traces place the fault downstream."
+      },
+      {
+        "service": "post-storage-service",
+        "reason": "Its calls-in dropped to 0 only because compose-post-service stopped calling it; its own p95 remains normal."
+      },
+      {
+        "service": "user-timeline-service",
+        "reason": "It has no incoming calls now because compose-post-service stopped invoking it, while its own latency stays normal."
+      },
+      {
+        "service": "home-timeline-service",
+        "reason": "Only a slight traffic drop and no signal of its own; no evidence it is the origin of the compose-post failure."
+      },
+      {
+        "service": "text-service",
+        "reason": "It keeps normal traffic and latency; there is no evidence it is failing."
+      },
+      {
+        "service": "unique-id-service",
+        "reason": "It keeps normal traffic and latency; there is no evidence it is failing."
+      },
+      {
+        "service": "media-service",
+        "reason": "It keeps normal traffic and latency; there is no evidence it is failing."
+      },
+      {
+        "service": "user-memcached",
+        "reason": "It has almost no signal of its own and is only a dependency of user-service, with no evidence it is the source of the current outage."
+      }
+    ]
+  },
+  "rca_tasks": [
+    {
+      "priority": 1,
+      "status": "in_progress",
+      "investigation_goal": "Explain what is happening to user-service: is the fault in it, its own network included, or in another service? Lead: user-service is unreachable or down: compose-post-service now reports new errors connecting to it, compose-post->user-service calls are 100% failed and unanswered, and user-service itself has disappeared from metrics and serves no requests.",
+      "target_resource": "user-service",
+      "resource_type": "service",
+      "suggested_tools": [
+        "get_pods_from_service",
+        "get_logs",
+        "get_metrics_range",
+        "get_traces",
+        "kubectl_describe"
+      ]
+    },
+    {
+      "priority": 2,
+      "status": "in_progress",
+      "investigation_goal": "Explain what is happening to compose-post-service: is the fault in it, its own network included, or in another service? Lead: compose-post-service is heavily degraded with 996 threads, large RSS growth, 39% no-span share, p95 11629 ms, and new timeout/error lines, so it may be the component amplifying the outage.",
+      "target_resource": "compose-post-service",
+      "resource_type": "service",
+      "suggested_tools": [
+        "get_traces",
+        "get_logs",
+        "get_metrics_range",
+        "get_pods_from_service"
+      ]
+    },
+    {
+      "priority": 3,
+      "status": "pending",
+      "investigation_goal": "Explain what is happening to user-mongodb: is the fault in it, its own network included, or in another service? Lead: user-mongodb is a fact-based candidate because user-service uses it and user-service has stopped producing metrics and requests; a database problem there could make user-service unresponsive even though the detector did not flag it directly.",
+      "target_resource": "user-mongodb",
+      "resource_type": "service",
+      "suggested_tools": [
+        "get_pods_from_service",
+        "get_logs",
+        "get_metrics_range",
+        "get_dependencies"
+      ]
+    },
+    {
+      "priority": 4,
+      "status": "pending",
+      "investigation_goal": "Explain what is happening to nginx-thrift: is the fault in it, its own network included, or in another service? The anomaly detector ranks it number 3 (degree 21.91, in alarm: above 1) and the triage gave no hypothesis on it.",
+      "target_resource": "nginx-thrift",
+      "resource_type": "service",
+      "suggested_tools": []
+    }
+  ],
+  "rca_analyses_list": [
+    {
+      "verdict": "supported",
+      "points_to": null,
+      "evidence": [
+        "user-service had traffic 0.0x and no requests served; detector says its metrics disappeared at 14:56:30 UTC.",
+        "get_pods_from_service for user-service returned one pod, user-service-5b549cc8dc-n2v99, in Pending state with ready 0/1 and reason Unschedulable.",
+        "kubectl describe pod user-service-5b549cc8dc-n2v99 shows PodScheduled=False and node selector kubernetes.io/hostname=extra-node.",
+        "The pod events show FailedScheduling: 0/2 nodes available; 1 node did not match the pod's node affinity/selector and 1 node had untolerated taint node-role.kubernetes.io/control-plane."
+      ],
+      "diagnosis": "user-service is down because its pod cannot be scheduled onto any node due to a node selector/affinity mismatch, so no user-service instance is running to accept RPCs.",
+      "reasoning": "The failure is local to user-service's deployment/configuration: it has no running pod and Kubernetes reports unschedulable due to its own node selector, which directly explains why compose-post-service cannot connect. This fits better than blaming another service, because the caller's other RPCs are not the primary issue here and user-service itself is absent rather than returning application errors.",
+      "task": {
+        "priority": 1,
+        "status": "completed",
+        "investigation_goal": "Explain what is happening to user-service: is the fault in it, its own network included, or in another service? Lead: user-service is unreachable or down: compose-post-service now reports new errors connecting to it, compose-post->user-service calls are 100% failed and unanswered, and user-service itself has disappeared from metrics and serves no requests.",
+        "target_resource": "user-service",
+        "resource_type": "service",
+        "suggested_tools": [
+          "get_pods_from_service",
+          "get_logs",
+          "get_metrics_range",
+          "get_traces",
+          "kubectl_describe"
+        ]
+      },
+      "insights": [
+        "user-service had no running pod; the only replica was Pending with ready 0/1 and reason Unschedulable",
+        "The pod was not scheduled because it required node selector kubernetes.io/hostname=extra-node",
+        "Kubernetes reported 0/2 nodes available: one node did not match the pod's selector/affinity and the control-plane node had an untolerated taint",
+        "The outage was caused by a deployment/configuration issue in user-service, not by an application-level crash or runtime failure",
+        "Because user-service was unscheduled and absent from the cluster, dependent callers could not connect to it, explaining the service outage"
+      ],
+      "steps_performed": [
+        "Checked pods for the user-service using get_pods_from_service",
+        "Inspected the user-service pod details and scheduling events using kubectl_describe",
+        "Correlated the pod state, node selector, and scheduler events to identify the scheduling blocker",
+        "Submitted the final RCA verdict using submit_verdict"
+      ],
+      "tools_stats": {
+        "get_pods_from_service": 1,
+        "kubectl_describe": 1,
+        "submit_verdict": 1
+      },
+      "message_history": [
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_pods_from_service",
+              "args": {
+                "service_name": "user-service"
+              },
+              "id": "call_36dee8120faa4ec1b6bace3819fb9727",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service_name\": \"user-service\",\n  \"namespace\": \"test-social-network\",\n  \"pods\": [\n    {\n      \"pod_name\": \"user-service-5b549cc8dc-n2v99\",\n      \"pod_status\": \"Pending\",\n      \"ready\": \"0/1\",\n      \"restarts\": 0,\n      \"reason\": \"Unschedulable\"\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "kubectl_describe",
+              "args": {
+                "resourceType": "pod",
+                "name": "user-service-5b549cc8dc-n2v99",
+                "namespace": "test-social-network",
+                "context": "",
+                "allNamespaces": false
+              },
+              "id": "call_4fc422b9a16c4c1fbeb44c3503e53829",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Name:             user-service-5b549cc8dc-n2v99\nNamespace:        test-social-network\nPriority:         0\nService Account:  default\nNode:             <none>\nLabels:           app=user-service\n                  pod-template-hash=5b549cc8dc\n                  service=user-service\nAnnotations:      <none>\nStatus:           Pending\nIP:               \nIPs:              <none>\nControlled By:    ReplicaSet/user-service-5b549cc8dc\nContainers:\n  user-service:\n    Image:      docker.io/deathstarbench/social-network-microservices:latest\n    Port:       9090/TCP\n    Host Port:  0/TCP\n    Command:\n      UserService\n    Environment:  <none>\n    Mounts:\n      /social-network-microservices/config/jaeger-config.yml from user-service-config (rw,path=\"jaeger-config.yml\")\n      /social-network-microservices/config/service-config.json from user-service-config (rw,path=\"service-config.json\")\n      /var/run/secrets/kubernetes.io/serviceaccount from kube-api-access-nww8b (ro)\nConditions:\n  Type           Status\n  PodScheduled   False \nVolumes:\n  user-service-config:\n    Type:      ConfigMap (a volume populated by a ConfigMap)\n    Name:      user-service\n    Optional:  false\n  kube-api-access-nww8b:\n    Type:                    Projected (a volume that contains injected data from multiple sources)\n    TokenExpirationSeconds:  3607\n    ConfigMapName:           kube-root-ca.crt\n    Optional:                false\n    DownwardAPI:             true\nQoS Class:                   BestEffort\nNode-Selectors:              kubernetes.io/hostname=extra-node\nTolerations:                 node.kubernetes.io/not-ready:NoExecute op=Exists for 300s\n                             node.kubernetes.io/unreachable:NoExecute op=Exists for 300s\nEvents:\n  Type     Reason            Age    From               Message\n  ----     ------            ----   ----               -------\n  Warning  FailedScheduling  2m39s  default-scheduler  0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 node(s) had untolerated taint {node-role.kubernetes.io/control-plane: }. preemption: 0/2 nodes are available: 2 Preemption is not helpful for scheduling.\n"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "submit_verdict",
+              "args": {
+                "evidence": [
+                  "user-service had traffic 0.0x and no requests served; detector says its metrics disappeared at 14:56:30 UTC.",
+                  "get_pods_from_service for user-service returned one pod, user-service-5b549cc8dc-n2v99, in Pending state with ready 0/1 and reason Unschedulable.",
+                  "kubectl describe pod user-service-5b549cc8dc-n2v99 shows PodScheduled=False and node selector kubernetes.io/hostname=extra-node.",
+                  "The pod events show FailedScheduling: 0/2 nodes available; 1 node did not match the pod's node affinity/selector and 1 node had untolerated taint node-role.kubernetes.io/control-plane."
+                ],
+                "diagnosis": "user-service is down because its pod cannot be scheduled onto any node due to a node selector/affinity mismatch, so no user-service instance is running to accept RPCs.",
+                "reasoning": "The failure is local to user-service's deployment/configuration: it has no running pod and Kubernetes reports unschedulable due to its own node selector, which directly explains why compose-post-service cannot connect. This fits better than blaming another service, because the caller's other RPCs are not the primary issue here and user-service itself is absent rather than returning application errors.",
+                "verdict": "supported",
+                "points_to": null
+              },
+              "id": "call_d451a12ba3034ca3ba2974a15b009d20",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Verdict submitted successfully. Investigation complete."
+        }
+      ]
+    },
+    {
+      "verdict": "refuted",
+      "points_to": "user-service",
+      "evidence": [
+        "compose-post-service traces over 14:50:30-14:57:45 UTC show 18/20 long traces with a 10,000.2 ms compose_creator_client call to user-service where reached_callee=false.",
+        "compose-post-service logs around the alarm added 'Failed to connect to user-service' (x89) and 'Failed to connect user-service-client' (x54), plus 'ClientPool pop timeout' (x89).",
+        "Snapshot at 14:57:00 UTC shows user-service had degree 108, its metrics disappeared, and it served 0.0 requests/s while compose-post-service was in alarm.",
+        "The same snapshot shows compose-post-service still reached text-service, media-service, and unique-id-service normally, while the failed moved call was compose-post-service -> user-service with failed 100% and unanswered 100%."
+      ],
+      "diagnosis": "user-service is unavailable or refusing connections, so compose-post-service waits about 10 s for the user-service Thrift call and then times out; its own other outbound calls remain normal.",
+      "reasoning": "The failure is isolated to calls from compose-post-service to user-service, while compose-post-service's other dependencies stay normal and the traces show no answer from user-service. That pattern fits a downstream outage much better than a fault inside compose-post-service itself or its own network.",
+      "task": {
+        "priority": 2,
+        "status": "completed",
+        "investigation_goal": "Explain what is happening to compose-post-service: is the fault in it, its own network included, or in another service? Lead: compose-post-service is heavily degraded with 996 threads, large RSS growth, 39% no-span share, p95 11629 ms, and new timeout/error lines, so it may be the component amplifying the outage.",
+        "target_resource": "compose-post-service",
+        "resource_type": "service",
+        "suggested_tools": [
+          "get_traces",
+          "get_logs",
+          "get_metrics_range",
+          "get_pods_from_service"
+        ]
+      },
+      "insights": [
+        "compose-post-service requests were timing out on the compose_creator_client call to user-service, consistently around 10 seconds",
+        "The downstream user-service was not reachable from compose-post-service; traces show reached_callee=false and no successful response from user-service",
+        "The issue was isolated to the compose-post-service -> user-service dependency path; other compose-post-service calls to text-service, media-service, and unique-id-service remained normal",
+        "Log evidence showed repeated connection failures and client pool timeouts for user-service, supporting a downstream availability problem rather than an internal compose-post-service defect",
+        "Snapshot data indicated user-service had effectively stopped serving traffic while compose-post-service was in alarm, confirming user-service as the root cause"
+      ],
+      "steps_performed": [
+        "Checked compose-post-service error traces using get_traces with only_errors=true",
+        "Re-ran compose-post-service trace analysis using get_traces without error-only filtering and with a 500 ms duration threshold",
+        "Analyzed slow trace groups and identified repeated 10,000 ms compose_creator_client calls to user-service with reached_callee=false",
+        "Correlated trace patterns with service-level evidence from logs and snapshot data for user-service and compose-post-service",
+        "Submitted verdict pointing to user-service as the failing downstream dependency"
+      ],
+      "tools_stats": {
+        "get_traces": 2,
+        "submit_verdict": 1
+      },
+      "message_history": [
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_traces",
+              "args": {
+                "service_name": "compose-post-service",
+                "only_errors": true,
+                "min_duration_ms": null,
+                "minutes": 10
+              },
+              "id": "call_b3f30ae6d9d44bd0bde30c5ef279662a",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"compose-post-service\",\n  \"info\": \"No trace where a span of 'compose-post-service' has an error, in 14:50:30-14:57:36 UTC (last 7.1 min). The service does have other traces in this window. A failure can be marked only on the callers: search again without only_errors.\"\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "get_traces",
+              "args": {
+                "service_name": "compose-post-service",
+                "only_errors": false,
+                "min_duration_ms": 500,
+                "minutes": 10
+              },
+              "id": "call_abea4803741346fc9fe897fafca17ba0",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"compose-post-service\",\n  \"window\": \"14:50:30-14:57:45 UTC (last 7.3 min)\",\n  \"filter\": \"a duration of at least 500 ms\",\n  \"traces_count\": 20,\n  \"groups\": [\n    {\n      \"traces\": \"18 of 20\",\n      \"newest_utc\": \"14:57:44\",\n      \"has_error\": true,\n      \"look_at\": {\n        \"problem\": \"call without answer\",\n        \"service\": \"compose-post-service\",\n        \"operation\": \"compose_creator_client\",\n        \"duration_ms\": 10000.2,\n        \"calls\": \"user-service\",\n        \"reached_callee\": false\n      },\n      \"latency_ms\": {\n        \"median\": 10001.7,\n        \"max\": 10003.8\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> text-service -> media-service -> unique-id-service -> text-service -> url-shorten-service -> user-mention-service\",\n      \"trace_ids\": [\n        \"018c24b069db60b9\",\n        \"0d76701028e56494\",\n        \"08d463c409d3377d\"\n      ]\n    },\n    {\n      \"traces\": \"1 of 20\",\n      \"newest_utc\": \"14:57:44\",\n      \"has_error\": true,\n      \"look_at\": {\n        \"problem\": \"error inside the service\",\n        \"service\": \"nginx-thrift\",\n        \"operation\": \"/wrk2-api/post/compose\",\n        \"duration_ms\": 10000.2,\n        \"status\": \"500\"\n      },\n      \"latency_ms\": {\n        \"median\": 10001.0,\n        \"max\": 10001.0\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> media-service -> compose-post-service -> text-service -> unique-id-service -> text-service -> url-shorten-service -> user-mention-service\",\n      \"trace_ids\": [\n        \"2856b9697a39f7ab\"\n      ]\n    },\n    {\n      \"traces\": \"1 of 20\",\n      \"newest_utc\": \"14:57:44\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time waiting for this call\",\n        \"service\": \"compose-post-service\",\n        \"operation\": \"compose_creator_client\",\n        \"duration_ms\": 10000.2,\n        \"calls\": \"user-service\",\n        \"reached_callee\": false\n      },\n      \"latency_ms\": {\n        \"median\": 10001.7,\n        \"max\": 10001.7\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> text-service -> compose-post-service -> media-service -> unique-id-service -> text-service -> user-mention-service -> url-shorten-service\",\n      \"trace_ids\": [\n        \"79aaaa848e0e539f\"\n      ]\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "",
+          "tool_calls": [
+            {
+              "name": "submit_verdict",
+              "args": {
+                "evidence": [
+                  "compose-post-service traces over 14:50:30-14:57:45 UTC show 18/20 long traces with a 10,000.2 ms compose_creator_client call to user-service where reached_callee=false.",
+                  "compose-post-service logs around the alarm added 'Failed to connect to user-service' (x89) and 'Failed to connect user-service-client' (x54), plus 'ClientPool pop timeout' (x89).",
+                  "Snapshot at 14:57:00 UTC shows user-service had degree 108, its metrics disappeared, and it served 0.0 requests/s while compose-post-service was in alarm.",
+                  "The same snapshot shows compose-post-service still reached text-service, media-service, and unique-id-service normally, while the failed moved call was compose-post-service -> user-service with failed 100% and unanswered 100%."
+                ],
+                "diagnosis": "user-service is unavailable or refusing connections, so compose-post-service waits about 10 s for the user-service Thrift call and then times out; its own other outbound calls remain normal.",
+                "reasoning": "The failure is isolated to calls from compose-post-service to user-service, while compose-post-service's other dependencies stay normal and the traces show no answer from user-service. That pattern fits a downstream outage much better than a fault inside compose-post-service itself or its own network.",
+                "verdict": "refuted",
+                "points_to": "user-service"
+              },
+              "id": "call_bdb30bd81776403ab0f8b5cac64b3e5a",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Verdict submitted successfully. Investigation complete."
+        }
+      ]
+    }
+  ],
+  "tasks_to_be_executed": [],
+  "final_report": {
+    "root_cause": "user-service was unavailable because its only pod was Pending and Unschedulable: Kubernetes could not place it on any node due to the pod\u2019s node selector/affinity requiring kubernetes.io/hostname=extra-node, while the available nodes either did not match that selector or had an untolerated control-plane taint. As a result, no user-service instance was running to accept RPCs, which explains the compose-post-service connection failures and the downstream gateway slowdown.",
+    "affected_resources": [
+      "user-service",
+      "compose-post-service",
+      "nginx-thrift",
+      "user-timeline-service",
+      "post-storage-service",
+      "home-timeline-service",
+      "user-mongodb"
+    ],
+    "evidence_summary": "The user-service investigator found that user-service had 0.0x traffic, no requests served, and its metrics disappeared; get_pods_from_service returned a single Pending pod with ready 0/1 and reason Unschedulable; kubectl describe showed PodScheduled=False and a selector for kubernetes.io/hostname=extra-node; scheduler events reported 0/2 nodes available because one node did not match the selector/affinity and the other had an untolerated control-plane taint. The compose-post-service investigator confirmed the dependency failure: long traces contained ~10 s compose_creator_client calls to user-service with reached_callee=false, logs showed repeated 'Failed to connect to user-service' and 'ClientPool pop timeout', and compose-post-service\u2019s other dependencies remained normal. Together these show a real application fault centered on user-service, not a detector false alarm or a compose-post internal bug.",
+    "investigation_summary": "The detector alarmed on nginx-thrift and several downstream services after compose-post requests began timing out. Triage correctly suspected user-service as the deepest explicit culprit. Investigation #1 confirmed user-service had no running pod because Kubernetes could not schedule it. Investigation #2 linked that outage to the observed compose-post-service timeouts and connection errors. No additional evidence was needed to localize the incident, so the report is complete.",
+    "detection": true,
+    "localization": [
+      "user-service"
+    ]
+  },
+  "prompts_config": {},
+  "langsmith_run_id": "94120dd4-4ea5-44b2-822e-d32ae93e1de7",
+  "experiment_name": "Q - Hypothesis Orcrist P2 B7 - Social Network - Assign Pod to Non-Existent Node (test_assign_to_non_existent_node_social_network__r1_attempt-1)",
+  "agent_id": "Q",
+  "agent_configuration_name": "Q - Hypothesis Orcrist P2 B7",
+  "stats": {
+    "run_id": "94120dd4-4ea5-44b2-822e-d32ae93e1de7",
+    "experiment_name": "Q - Hypothesis Orcrist P2 B7 - Social Network - Assign Pod to Non-Existent Node (test_assign_to_non_existent_node_social_network",
+    "status": "success",
+    "execution_time_seconds": 44.60827,
+    "total_tokens": 55879,
+    "total_cost": 0.02745,
+    "langsmith_url": "https://smith.langchain.com/o/c6e347a7-d8e4-4610-b18c-5a37e9448bb6/projects/p/9d66e647-0a32-4360-8198-97ce7fda45ac/r/94120dd4-4ea5-44b2-822e-d32ae93e1de7?trace_id=94120dd4-4ea5-44b2-822e-d32ae93e1de7&start_time=2026-12-25T14:57:45.839624",
+    "agent_stats": {
+      "supervisor_agent": {
+        "total_tokens": 7119,
+        "input_tokens": 5637,
+        "output_tokens": 1482,
+        "cost": 0.006669,
+        "runs_count": 1,
+        "execution_time_seconds": 6.094281,
+        "models": [
+          "gpt-5.4-mini"
+        ]
+      },
+      "rca_agent": {
+        "total_tokens": 36493,
+        "input_tokens": 33349,
+        "output_tokens": 3144,
+        "cost": 0.014147999999999999,
+        "runs_count": 2,
+        "execution_time_seconds": 43.412696,
+        "models": [
+          "gpt-5.4-mini"
+        ]
+      },
+      "schedule_rca_tasks": {
+        "total_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+        "runs_count": 1,
+        "execution_time_seconds": 0.003888,
+        "models": []
+      },
+      "planner_agent": {
+        "total_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+        "runs_count": 1,
+        "execution_time_seconds": 0.00292,
+        "models": []
+      },
+      "triage_agent": {
+        "total_tokens": 12267,
+        "input_tokens": 10793,
+        "output_tokens": 1474,
+        "cost": 0.006633,
+        "runs_count": 1,
+        "execution_time_seconds": 13.271151,
+        "models": [
+          "gpt-5.4-mini"
+        ]
+      }
+    }
+  },
+  "testbed": {
+    "application_name": [
+      "Social Network"
+    ],
+    "fault_name": "Assign Pod to Non-Existent Node",
+    "target_namespace": "test-social-network",
+    "trace_service_starting_point": "nginx-thrift",
+    "rca_tasks_per_iteration": "2",
+    "max_tool_calls": "7",
+    "triage_max_tool_calls": "3"
+  },
+  "jaeger_start_us": null,
+  "evaluation": {
+    "detection": true,
+    "localization": true,
+    "localization_any": true,
+    "localization_legacy": true,
+    "blamed_harness": false,
+    "rca_score": 5,
+    "rca_motivation": "Agent correctly identifies user-service as down because its pod is Pending/Unschedulable due to a nodeSelector requiring hostname=extra-node, and that no such schedulable node exists. This matches the ground truth\u2019s deleted/reapplied deployment with nodeSelector.kubernetes.io/hostname: extra-node and unschedulable pods; extra control-plane taint detail doesn\u2019t contradict the core injected cause."
+  }
+}

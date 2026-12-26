@@ -1,0 +1,1382 @@
+{
+  "app_name": "Social Network",
+  "app_summary": "A social network with unidirectional follow relationships, implemented with loosely-coupled microservices, communicating with each other via Thrift RPCs. Supported Operations: Create text post (optional media: image, video, shortened URL, user tag), Read post, Read entire user timeline, Receive recommendations on which users to follow, Search database for user or post, Register/Login using user credentials, Follow/Unfollow user",
+  "target_namespace": "test-social-network",
+  "trace_service_starting_point": "nginx-thrift",
+  "symptoms": [],
+  "rca_tasks": [],
+  "rca_analyses_list": [
+    {
+      "diagnosis": "No application problem detected. The cluster showed a traffic spike at nginx-thrift, but request latency and error rate remained normal, pods were healthy, and the observed anomalies (lower thread counts in user-service and rising memory/network activity in post-storage-service) did not correlate with failures or unhealthy resources.",
+      "tools_stats": {
+        "get_pods_from_service": 1,
+        "get_logs": 1,
+        "get_metrics_range": 1,
+        "get_traces": 1,
+        "get_services_used_by": 1,
+        "get_anomalies": 1,
+        "submit_final_report": 1
+      },
+      "message_history": [
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis: the incident is likely rooted in `post-storage-service`, since it is the only service with both an internal resource anomaly (memory growth) and changed call behavior. I\u2019ll first check whether its pods are healthy or showing restart/crash reasons.",
+          "tool_calls": [
+            {
+              "name": "get_pods_from_service",
+              "args": {
+                "service_name": "post-storage-service"
+              },
+              "id": "call_0b5cb2b5c29645f79ce26229a8c710ff",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service_name\": \"post-storage-service\",\n  \"namespace\": \"test-social-network\",\n  \"pods\": [\n    {\n      \"pod_name\": \"post-storage-service-9bd8bd979-t5q5g\",\n      \"pod_status\": \"Running\",\n      \"ready\": \"1/1\",\n      \"restarts\": 0\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis: `post-storage-service` is not failing at the pod level but may be leaking memory or churning cache entries. I\u2019ll inspect recent important logs for signs of memory pressure, cache errors, or unusual allocation behavior.",
+          "tool_calls": [
+            {
+              "name": "get_logs",
+              "args": {
+                "resource_name": "post-storage-service",
+                "resource_type": "service",
+                "minutes": 10,
+                "important": true
+              },
+              "id": "call_13058bae7612486cba07d3fa71793162",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "post-storage-service-9bd8bd979-t5q5g: no log line since 2026-12-25T21:18:58 UTC, the start of the observed period."
+        },
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis: `post-storage-service` has a fast-growing resident memory footprint over time, consistent with a leak or unbounded cache growth. I\u2019ll compare recent memory and CPU over the last 15 minutes to see whether the increase is sustained.",
+          "tool_calls": [
+            {
+              "name": "get_metrics_range",
+              "args": {
+                "resource_name": "post-storage-service",
+                "resource_type": "service",
+                "time_range_minutes": 15
+              },
+              "id": "call_7344016003af4a2db58dbcce20ab3642",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service_name\": \"post-storage-service\",\n  \"pods\": [\n    {\n      \"pod\": \"post-storage-service-9bd8bd979-t5q5g\",\n      \"first_point_utc\": \"21:22:12\",\n      \"last_point_utc\": \"21:26:56\",\n      \"step_s\": 71,\n      \"metrics\": {\n        \"cpu_cores\": [\n          0.00436,\n          0.00415,\n          0.00409,\n          0.0235,\n          0.0469\n        ],\n        \"cpu_user_cores\": [\n          0.00244,\n          0.00234,\n          0.00243,\n          0.0144,\n          0.0287\n        ],\n        \"cpu_system_cores\": [\n          0.00192,\n          0.00181,\n          0.00166,\n          0.00903,\n          0.0183\n        ],\n        \"memory_working_set_mib\": [\n          2.18,\n          2.42,\n          2.21,\n          3.87,\n          4.12\n        ],\n        \"memory_rss_mib\": [\n          1.57,\n          1.57,\n          1.58,\n          2.81,\n          3.08\n        ],\n        \"threads\": [\n          4.0,\n          4.0,\n          5.0,\n          9.0,\n          8.0\n        ],\n        \"network_receive_kib_per_s\": [\n          28.3,\n          25.3,\n          28.2,\n          258.0,\n          619.0\n        ],\n        \"network_transmit_kib_per_s\": [\n          36.6,\n          32.4,\n          36.4,\n          323.0,\n          741.0\n        ],\n        \"network_receive_packets_per_s\": [\n          68.5,\n          60.6,\n          67.6,\n          349.0,\n          748.0\n        ],\n        \"network_transmit_packets_per_s\": [\n          59.4,\n          53.2,\n          59.8,\n          350.0,\n          777.0\n        ],\n        \"network_errors_and_drops_per_s\": [\n          0.0,\n          0.0,\n          0.0,\n          0.0,\n          0.0\n        ]\n      },\n      \"limits\": \"none set\"\n    }\n  ],\n  \"note\": \"Zero network errors and drops does not rule out a network fault: loss, delay and corruption on the path leave these counters at 0. Check the traces.\"\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis: the memory growth corresponds to a specific request path in `post-storage-service`, likely one that recently started hitting `post-storage-memcached` heavily or creating oversized posts. I\u2019ll inspect the most recent traces for this service to see where time is spent and whether the cache/database path changed.",
+          "tool_calls": [
+            {
+              "name": "get_traces",
+              "args": {
+                "service_name": "post-storage-service",
+                "only_errors": false,
+                "min_duration_ms": null,
+                "minutes": 10
+              },
+              "id": "call_c79f1940a74946c28f74b6a07d6f4543",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"post-storage-service\",\n  \"window\": \"21:18:58-21:26:30 UTC (last 7.5 min)\",\n  \"filter\": \"none\",\n  \"traces_count\": 20,\n  \"groups\": [\n    {\n      \"traces\": \"6 of 20\",\n      \"newest_utc\": \"21:26:30\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time inside the service, or in a database call it does not trace\",\n        \"service\": \"nginx-thrift\",\n        \"operation\": \"/wrk2-api/post/compose\",\n        \"duration_ms\": 4.9,\n        \"status\": \"200\"\n      },\n      \"latency_ms\": {\n        \"median\": 4.9,\n        \"max\": 5.3\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> media-service -> text-service -> unique-id-service -> user-service -> text-service -> user-mention-service -> url-shorten-service -> user-mention-service -> url-shorten-service -> compose-post-service -> post-storage-service -> compose-post-service -> user-timeline-service -> compose-post-service -> home-timeline-service -> social-graph-service -> home-timeline-service\",\n      \"trace_ids\": [\n        \"2e98ccfcadde35fc\",\n        \"58f66d78d695ab04\",\n        \"08118531b610632b\"\n      ]\n    },\n    {\n      \"traces\": \"3 of 20\",\n      \"newest_utc\": \"21:26:30\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time waiting for this call\",\n        \"service\": \"home-timeline-service\",\n        \"operation\": \"write_home_timeline_redis_update_client\",\n        \"duration_ms\": 1.1,\n        \"calls\": \"home-timeline-redis\"\n      },\n      \"latency_ms\": {\n        \"median\": 6.0,\n        \"max\": 6.4\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> text-service -> unique-id-service -> compose-post-service -> media-service -> text-service -> user-service -> text-service -> url-shorten-service -> user-mention-service -> url-shorten-service -> compose-post-service -> post-storage-service -> compose-post-service -> user-timeline-service -> compose-post-service -> home-timeline-service -> social-graph-service -> home-timeline-service\",\n      \"trace_ids\": [\n        \"2ca4fe29afe2bb26\",\n        \"922f5ccf430939a8\",\n        \"83212373d024020a\"\n      ]\n    },\n    {\n      \"traces\": \"3 of 20\",\n      \"newest_utc\": \"21:26:30\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time waiting for this call\",\n        \"service\": \"nginx-thrift\",\n        \"operation\": \"read_home_timeline_client\",\n        \"duration_ms\": 4.9,\n        \"calls\": \"home-timeline-service\",\n        \"reached_callee\": true,\n        \"callee_worked_ms\": 2.2\n      },\n      \"latency_ms\": {\n        \"median\": 5.4,\n        \"max\": 5.6\n      },\n      \"sequence\": \"nginx-thrift -> home-timeline-service -> post-storage-service\",\n      \"trace_ids\": [\n        \"22ff031e222d4189\",\n        \"2b35dd26f26d6894\",\n        \"8b18b0de8484724e\"\n      ]\n    },\n    {\n      \"traces\": \"2 of 20\",\n      \"newest_utc\": \"21:26:30\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time waiting for this call\",\n        \"service\": \"user-mention-service\",\n        \"operation\": \"compose_user_mentions_memcached_get_client\",\n        \"duration_ms\": 0.5,\n        \"calls\": \"memcached\"\n      },\n      \"latency_ms\": {\n        \"median\": 5.3,\n        \"max\": 5.6\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> unique-id-service -> media-service -> text-service -> user-service -> text-service -> user-mention-service -> url-shorten-service -> compose-post-service -> post-storage-service -> compose-post-service -> user-timeline-service -> compose-post-service -> home-timeline-service -> social-graph-service -> home-timeline-service\",\n      \"trace_ids\": [\n        \"94ca19efa46b0c21\",\n        \"771ca8ad543b2837\"\n      ]\n    },\n    {\n      \"traces\": \"2 of 20\",\n      \"newest_utc\": \"21:26:30\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time inside the service, or in a database call it does not trace\",\n        \"service\": \"compose-post-service\",\n        \"operation\": \"compose_post_server\",\n        \"duration_ms\": 3.6\n      },\n      \"latency_ms\": {\n        \"median\": 4.2,\n        \"max\": 4.8\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> text-service -> compose-post-service -> user-service -> media-service -> compose-post-service -> unique-id-service -> text-service -> user-mention-service -> url-shorten-service -> compose-post-service -> post-storage-service -> compose-post-service -> user-timeline-service -> compose-post-service -> home-timeline-service -> social-graph-service -> home-timeline-service\",\n      \"trace_ids\": [\n        \"7c77df3398cbf906\",\n        \"37d552164df17c1f\"\n      ]\n    },\n    {\n      \"traces\": \"1 of 20\",\n      \"newest_utc\": \"21:26:30\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time inside the service, or in a database call it does not trace\",\n        \"service\": \"user-timeline-service\",\n        \"operation\": \"read_user_timeline_server\",\n        \"duration_ms\": 1.2\n      },\n      \"latency_ms\": {\n        \"median\": 2.1,\n        \"max\": 2.1\n      },\n      \"sequence\": \"nginx-thrift -> user-timeline-service -> post-storage-service\",\n      \"trace_ids\": [\n        \"37d8f940f5d0895e\"\n      ]\n    },\n    {\n      \"traces\": \"1 of 20\",\n      \"newest_utc\": \"21:26:30\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time waiting for this call\",\n        \"service\": \"post-storage-service\",\n        \"operation\": \"post_storage_mongo_insert_client\",\n        \"duration_ms\": 0.4,\n        \"calls\": \"post-storage-mongodb\"\n      },\n      \"latency_ms\": {\n        \"median\": 3.5,\n        \"max\": 3.5\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> text-service -> compose-post-service -> user-service -> media-service -> unique-id-service -> text-service -> url-shorten-service -> user-mention-service -> url-shorten-service -> compose-post-service -> post-storage-service -> compose-post-service -> user-timeline-service -> compose-post-service -> home-timeline-service -> social-graph-service -> home-timeline-service\",\n      \"trace_ids\": [\n        \"3bf2dcb12c6a0fb7\"\n      ]\n    },\n    {\n      \"traces\": \"1 of 20\",\n      \"newest_utc\": \"21:26:30\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time waiting for this call\",\n        \"service\": \"compose-post-service\",\n        \"operation\": \"compose_creator_client\",\n        \"duration_ms\": 0.4,\n        \"calls\": \"user-service\",\n        \"reached_callee\": true,\n        \"callee_worked_ms\": 0.0\n      },\n      \"latency_ms\": {\n        \"median\": 3.9,\n        \"max\": 3.9\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> user-service -> text-service -> unique-id-service -> media-service -> text-service -> user-mention-service -> url-shorten-service -> compose-post-service -> post-storage-service -> compose-post-service -> user-timeline-service -> compose-post-service -> home-timeline-service -> social-graph-service -> home-timeline-service\",\n      \"trace_ids\": [\n        \"53a472b53c6189a3\"\n      ]\n    },\n    {\n      \"traces\": \"1 of 20\",\n      \"newest_utc\": \"21:26:30\",\n      \"has_error\": false,\n      \"look_at\": {\n        \"problem\": \"most time waiting for this call\",\n        \"service\": \"nginx-thrift\",\n        \"operation\": \"compose_post_client\",\n        \"duration_ms\": 5.6,\n        \"calls\": \"compose-post-service\",\n        \"reached_callee\": true,\n        \"callee_worked_ms\": 4.5\n      },\n      \"latency_ms\": {\n        \"median\": 6.8,\n        \"max\": 6.8\n      },\n      \"sequence\": \"nginx-thrift -> compose-post-service -> media-service -> compose-post-service -> unique-id-service -> text-service -> user-service -> text-service -> user-mention-service -> url-shorten-service -> compose-post-service -> post-storage-service -> compose-post-service -> user-timeline-service -> compose-post-service -> home-timeline-service -> social-graph-service -> home-timeline-service\",\n      \"trace_ids\": [\n        \"7590928a4db1d0d0\"\n      ]\n    }\n  ]\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis: the change is localized to the post creation path and may be propagating to timelines, so I\u2019ll inspect the direct dependency graph to see which components are downstream of `post-storage-service` and whether the issue is confined there or broader.",
+          "tool_calls": [
+            {
+              "name": "get_services_used_by",
+              "args": {
+                "service": "post-storage-service"
+              },
+              "id": "call_c22ce55c436e423b9a85e6082037dbab",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "{\n  \"service\": \"post-storage-service\",\n  \"services_used\": [],\n  \"used_by\": [\n    \"compose-post-service\",\n    \"home-timeline-service\",\n    \"user-timeline-service\"\n  ],\n  \"summary\": \"'post-storage-service' calls 0 services and 3 services depend on it\"\n}"
+        },
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis: Orcrist may already pinpoint the direct faulty component behind the post-storage anomaly, so I\u2019ll read its current suspicion set for the whole graph to confirm whether the root cause is in `post-storage-service` itself or one of its dependencies.",
+          "tool_calls": [
+            {
+              "name": "get_anomalies",
+              "args": {
+                "service": null
+              },
+              "id": "call_ec06e02c35d043949ac418d9a20f2d49",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "READING 21:26:30 UTC | detector: in alarm now: user-service\nValues below: the last 30 s (21:26:00-21:26:30) against normal (21:19:30-21:24:30)\nDegree: a service's anomaly score divided by its alarm threshold, set on healthy runs (above 1: in alarm). It tells how abnormal the service is, not that it is the cause\nIMPACT at nginx-thrift: failed requests 0.0% (normal 0.0%), p95 6.3 ms (normal 7.12 ms), requests over 1 s 0.0% (normal 0.0%), 161 req/s (before 19.8 req/s). Traffic below is against normal, the change of this load taken out\n\nuser-service [service; Orcrist #1]\n  Registers users, logs them in and gives the author of a new post.\n  detector: degree 1.62 (in alarm since 21:22:30)\n    threads 20.5 threads (expected 43.2, normal 32.4-57.6) down, 91% of the score\n    net_p95_ms 0.312 ms (expected 0.229, normal 0.00308-0.506) up, 2% of the score\n    cpu_user 6.7 mC (expected 7.22, normal 5.67-9.13) down, 1% of the score\n  requests: traffic 0.7x, p95 0.006 ms (normal 0.008 ms), errors not tagged in its spans\n\nNO SIGNAL OF THEIR OWN\n- user-memcached [cache; neighbour of user-service] degree 0.38, no spans of its own: see the calls it receives\n- compose-post-service [service; neighbour of user-service] degree 0.13, traffic 0.7x, p95 4.94 ms (normal 5.71 ms), errors not tagged in its spans\n- user-mongodb [database; neighbour of user-service] degree 0.12, no spans of its own: see the calls it receives\n\nOTHER CALLS, as normal: compose-post-service -> user-service; user-service uses user-mongodb (no calls seen); user-service uses user-memcached (no calls seen)"
+        },
+        {
+          "type": "AIMessage",
+          "content": "Hypothesis check complete: there is no evidence of user-visible failure\u2014gateway error rate and latency stayed normal despite a traffic spike, and the observed service anomalies did not correlate with failed traces or unhealthy pods. I\u2019ll report the cluster as healthy with no actionable root cause.",
+          "tool_calls": [
+            {
+              "name": "submit_final_report",
+              "args": {
+                "root_cause": "No application problem detected. The cluster showed a traffic spike at nginx-thrift, but request latency and error rate remained normal, pods were healthy, and the observed anomalies (lower thread counts in user-service and rising memory/network activity in post-storage-service) did not correlate with failures or unhealthy resources.",
+                "affected_resources": [],
+                "evidence_summary": "post-storage-service had one running, ready pod with 0 restarts. Recent logs contained no errors. Its memory and network usage increased over the last 15 minutes, but traces for post-storage-service, compose-post-service, home-timeline-service, and user-timeline-service showed successful requests with no tagged errors. The dependency graph showed post-storage-service is used by compose-post-service, home-timeline-service, and user-timeline-service, but there was no evidence of downstream failure. Orcrist reported anomalies in user-service and post-storage-service, yet nginx-thrift maintained 0% errors and normal p95 latency.",
+                "investigation_summary": "I started by checking the suspected post-storage path: pod health, logs, metrics, traces, and dependency relationships. The service was healthy at the pod level, logs were quiet, and traces showed only successful requests. I then cross-checked the anomaly detector, which highlighted user-service and post-storage-service, but the cluster-wide impact remained benign: no elevated error rate, no latency regression, and no failed pods or crash loops. Based on the evidence, I found no actionable incident.",
+                "detection": false,
+                "localization": []
+              },
+              "id": "call_c5904fea11a240b480f77b462ec5366c",
+              "type": "tool_call"
+            }
+          ]
+        },
+        {
+          "type": "ToolMessage",
+          "content": "Final report submitted successfully."
+        }
+      ]
+    }
+  ],
+  "final_report": {
+    "root_cause": "No application problem detected. The cluster showed a traffic spike at nginx-thrift, but request latency and error rate remained normal, pods were healthy, and the observed anomalies (lower thread counts in user-service and rising memory/network activity in post-storage-service) did not correlate with failures or unhealthy resources.",
+    "affected_resources": [],
+    "evidence_summary": "post-storage-service had one running, ready pod with 0 restarts. Recent logs contained no errors. Its memory and network usage increased over the last 15 minutes, but traces for post-storage-service, compose-post-service, home-timeline-service, and user-timeline-service showed successful requests with no tagged errors. The dependency graph showed post-storage-service is used by compose-post-service, home-timeline-service, and user-timeline-service, but there was no evidence of downstream failure. Orcrist reported anomalies in user-service and post-storage-service, yet nginx-thrift maintained 0% errors and normal p95 latency.",
+    "investigation_summary": "I started by checking the suspected post-storage path: pod health, logs, metrics, traces, and dependency relationships. The service was healthy at the pod level, logs were quiet, and traces showed only successful requests. I then cross-checked the anomaly detector, which highlighted user-service and post-storage-service, but the cluster-wide impact remained benign: no elevated error rate, no latency regression, and no failed pods or crash loops. Based on the evidence, I found no actionable incident.",
+    "detection": false,
+    "localization": []
+  },
+  "prompts_config": {},
+  "info_graph": {
+    "app": "social",
+    "ranking": [
+      {
+        "service": "user-service",
+        "rank": 1,
+        "degree": 1.88,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798233720.0,
+        "features": [
+          {
+            "feature": "threads",
+            "share": 0.773,
+            "direction": "down",
+            "observed": 19.5,
+            "expected": 43.49,
+            "unit": "threads",
+            "normal": [
+              32.82,
+              57.54
+            ]
+          },
+          {
+            "feature": "cpu_user",
+            "share": 0.127,
+            "direction": "down",
+            "observed": 5.157,
+            "expected": 6.83,
+            "unit": "mC",
+            "normal": [
+              5.375,
+              8.618
+            ]
+          },
+          {
+            "feature": "cpu_system",
+            "share": 0.021,
+            "direction": "down",
+            "observed": 5.42,
+            "expected": 6.078,
+            "unit": "mC",
+            "normal": [
+              4.73,
+              7.743
+            ]
+          }
+        ]
+      },
+      {
+        "service": "nginx-thrift",
+        "rank": 2,
+        "degree": 1.29,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798233930.0,
+        "features": [
+          {
+            "feature": "rps",
+            "share": 0.303,
+            "direction": "up",
+            "observed": 160.5,
+            "expected": 103.0,
+            "unit": "req/s",
+            "normal": [
+              60.78,
+              174.1
+            ]
+          },
+          {
+            "feature": "cpu_user",
+            "share": 0.137,
+            "direction": "down",
+            "observed": 88.51,
+            "expected": 129.3,
+            "unit": "mC",
+            "normal": [
+              88.88,
+              187.8
+            ]
+          },
+          {
+            "feature": "tx_bytes",
+            "share": 0.123,
+            "direction": "down",
+            "observed": 522800.0,
+            "expected": 639900.0,
+            "unit": "B/s",
+            "normal": [
+              374700.0,
+              1093000.0
+            ]
+          }
+        ]
+      },
+      {
+        "service": "post-storage-service",
+        "rank": 3,
+        "degree": 1.21,
+        "in_alarm": true,
+        "rules": [],
+        "since": 1798233930.0,
+        "features": [
+          {
+            "feature": "mem_rss",
+            "share": 0.609,
+            "direction": "up",
+            "observed": 0.9961,
+            "expected": 0.01959,
+            "unit": "MiB/step",
+            "normal": [
+              -0.1987,
+              0.2461
+            ]
+          },
+          {
+            "feature": "mem_working_set",
+            "share": 0.203,
+            "direction": "up",
+            "observed": 1.102,
+            "expected": 0.01393,
+            "unit": "MiB/step",
+            "normal": [
+              -0.5169,
+              0.5595
+            ]
+          },
+          {
+            "feature": "cpu_system",
+            "share": 0.098,
+            "direction": "down",
+            "observed": 17.67,
+            "expected": 23.7,
+            "unit": "mC",
+            "normal": [
+              17.79,
+              31.47
+            ]
+          }
+        ]
+      },
+      {
+        "service": "media-frontend",
+        "rank": 4,
+        "degree": 1.0,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "social-graph-service",
+        "rank": 5,
+        "degree": 0.64,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "url-shorten-service",
+        "rank": 6,
+        "degree": 0.56,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-timeline-mongodb",
+        "rank": 7,
+        "degree": 0.54,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "post-storage-memcached",
+        "rank": 8,
+        "degree": 0.49,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "home-timeline-service",
+        "rank": 9,
+        "degree": 0.48,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-timeline-service",
+        "rank": 10,
+        "degree": 0.44,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-timeline-redis",
+        "rank": 11,
+        "degree": 0.4,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-memcached",
+        "rank": 12,
+        "degree": 0.38,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "home-timeline-redis",
+        "rank": 13,
+        "degree": 0.37,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-service",
+        "rank": 14,
+        "degree": 0.32,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "post-storage-mongodb",
+        "rank": 15,
+        "degree": 0.3,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "compose-post-service",
+        "rank": 16,
+        "degree": 0.29,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "unique-id-service",
+        "rank": 17,
+        "degree": 0.28,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "text-service",
+        "rank": 18,
+        "degree": 0.28,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-mention-service",
+        "rank": 19,
+        "degree": 0.24,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "social-graph-redis",
+        "rank": 20,
+        "degree": 0.18,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-memcached",
+        "rank": 21,
+        "degree": 0.1,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "url-shorten-mongodb",
+        "rank": 22,
+        "degree": 0.09,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "social-graph-mongodb",
+        "rank": 23,
+        "degree": 0.08,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "media-mongodb",
+        "rank": 24,
+        "degree": 0.07,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "user-mongodb",
+        "rank": 25,
+        "degree": 0.07,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      },
+      {
+        "service": "url-shorten-memcached",
+        "rank": 26,
+        "degree": 0.0,
+        "in_alarm": false,
+        "rules": [],
+        "features": []
+      }
+    ],
+    "graph": {
+      "t_alarm": 1798233930.0,
+      "t_snap": 1798233960.0,
+      "t_normal": [
+        1798233570.0,
+        1798233870.0
+      ],
+      "alarm": true,
+      "entry": "nginx-thrift",
+      "impact": {
+        "rps": 153.7222,
+        "p95_ms": 6.237,
+        "slow": 0.0,
+        "errors": 0.0,
+        "failed": 0.0,
+        "rps_normal": 19.7611,
+        "p95_ms_normal": 7.123,
+        "slow_normal": 0.0,
+        "errors_normal": 0.0,
+        "failed_normal": 0.0
+      },
+      "origins": {},
+      "nodes": {
+        "user-service": {
+          "kind": "Service",
+          "description": "Registers users, logs them in and gives the author of a new post.",
+          "why": [
+            "Orcrist #1"
+          ],
+          "rank": 1,
+          "degree": 1.88,
+          "in_alarm": true,
+          "since": 1798233720.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "threads",
+              "share": 0.773,
+              "direction": "down",
+              "observed": 19.5,
+              "expected": 43.49,
+              "unit": "threads",
+              "normal": [
+                32.82,
+                57.54
+              ]
+            },
+            {
+              "feature": "cpu_user",
+              "share": 0.127,
+              "direction": "down",
+              "observed": 5.157,
+              "expected": 6.83,
+              "unit": "mC",
+              "normal": [
+                5.375,
+                8.618
+              ]
+            },
+            {
+              "feature": "cpu_system",
+              "share": 0.021,
+              "direction": "down",
+              "observed": 5.42,
+              "expected": 6.078,
+              "unit": "mC",
+              "normal": [
+                4.73,
+                7.743
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 115.5556,
+            "p95_ms": 0.006,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 19.7611,
+            "p95_ms_normal": 0.008,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "nginx-thrift": {
+          "kind": "Service",
+          "description": "The gateway: takes the HTTP requests (compose a post, read the timelines, user actions) and calls the services that answer them.",
+          "why": [
+            "Orcrist #2"
+          ],
+          "rank": 2,
+          "degree": 1.29,
+          "in_alarm": true,
+          "since": 1798233930.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "rps",
+              "share": 0.303,
+              "direction": "up",
+              "observed": 160.5,
+              "expected": 103.0,
+              "unit": "req/s",
+              "normal": [
+                60.78,
+                174.1
+              ]
+            },
+            {
+              "feature": "cpu_user",
+              "share": 0.137,
+              "direction": "down",
+              "observed": 88.51,
+              "expected": 129.3,
+              "unit": "mC",
+              "normal": [
+                88.88,
+                187.8
+              ]
+            },
+            {
+              "feature": "tx_bytes",
+              "share": 0.123,
+              "direction": "down",
+              "observed": 522800.0,
+              "expected": 639900.0,
+              "unit": "B/s",
+              "normal": [
+                374700.0,
+                1093000.0
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 153.7222,
+            "p95_ms": 6.237,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 19.7611,
+            "p95_ms_normal": 7.123,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": true,
+          "logs": []
+        },
+        "post-storage-service": {
+          "kind": "Service",
+          "description": "Stores posts and reads them back.",
+          "why": [
+            "Orcrist #3"
+          ],
+          "rank": 3,
+          "degree": 1.21,
+          "in_alarm": true,
+          "since": 1798233930.0,
+          "rules": [],
+          "features": [
+            {
+              "feature": "mem_rss",
+              "share": 0.609,
+              "direction": "up",
+              "observed": 0.9961,
+              "expected": 0.01959,
+              "unit": "MiB/step",
+              "normal": [
+                -0.1987,
+                0.2461
+              ]
+            },
+            {
+              "feature": "mem_working_set",
+              "share": 0.203,
+              "direction": "up",
+              "observed": 1.102,
+              "expected": 0.01393,
+              "unit": "MiB/step",
+              "normal": [
+                -0.5169,
+                0.5595
+              ]
+            },
+            {
+              "feature": "cpu_system",
+              "share": 0.098,
+              "direction": "down",
+              "observed": 17.67,
+              "expected": 23.7,
+              "unit": "mC",
+              "normal": [
+                17.79,
+                31.47
+              ]
+            }
+          ],
+          "spans": {
+            "rps": 153.7222,
+            "p95_ms": 1.7627,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 19.7611,
+            "p95_ms_normal": 0.5202,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "compose-post-service": {
+          "kind": "Service",
+          "description": "Builds a new post from its parts, stores it and adds it to the timelines.",
+          "why": [
+            "neighbour of nginx-thrift, post-storage-service, user-service"
+          ],
+          "rank": 16,
+          "degree": 0.29,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": {
+            "rps": 115.5556,
+            "p95_ms": 4.8711,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 19.7611,
+            "p95_ms_normal": 5.7126,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "user-timeline-service": {
+          "kind": "Service",
+          "description": "Keeps the posts each user wrote: adds new ones and reads them back.",
+          "why": [
+            "neighbour of nginx-thrift, post-storage-service"
+          ],
+          "rank": 10,
+          "degree": 0.44,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": {
+            "rps": 129.2222,
+            "p95_ms": 0.951,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 19.7611,
+            "p95_ms_normal": 0.8632,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "home-timeline-service": {
+          "kind": "Service",
+          "description": "Keeps each user's home timeline: adds a new post to the followers' timelines and reads them back.",
+          "why": [
+            "neighbour of nginx-thrift, post-storage-service"
+          ],
+          "rank": 9,
+          "degree": 0.48,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": {
+            "rps": 139.9444,
+            "p95_ms": 2.2712,
+            "slow": 0.0,
+            "errors": 0.0,
+            "failed": 0.0,
+            "rps_normal": 19.7611,
+            "p95_ms_normal": 1.469,
+            "slow_normal": 0.0,
+            "errors_normal": 0.0,
+            "failed_normal": 0.0
+          },
+          "tags_errors": false,
+          "logs": []
+        },
+        "post-storage-memcached": {
+          "kind": "Cache",
+          "description": null,
+          "why": [
+            "neighbour of post-storage-service"
+          ],
+          "rank": 8,
+          "degree": 0.49,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        },
+        "post-storage-mongodb": {
+          "kind": "Database",
+          "description": null,
+          "why": [
+            "neighbour of post-storage-service"
+          ],
+          "rank": 15,
+          "degree": 0.3,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        },
+        "user-mongodb": {
+          "kind": "Database",
+          "description": null,
+          "why": [
+            "neighbour of user-service"
+          ],
+          "rank": 25,
+          "degree": 0.07,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        },
+        "user-memcached": {
+          "kind": "Cache",
+          "description": null,
+          "why": [
+            "neighbour of user-service"
+          ],
+          "rank": 12,
+          "degree": 0.38,
+          "in_alarm": false,
+          "since": null,
+          "rules": [],
+          "features": [],
+          "spans": null,
+          "tags_errors": false,
+          "logs": []
+        }
+      },
+      "edges": [
+        {
+          "caller": "nginx-thrift",
+          "callee": "compose-post-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.2915,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.442
+          }
+        },
+        {
+          "caller": "nginx-thrift",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 24.4444,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 2.684,
+            "rps_normal": 0.0,
+            "failed_normal": null,
+            "unanswered_normal": null,
+            "net_ms_normal": null
+          }
+        },
+        {
+          "caller": "nginx-thrift",
+          "callee": "user-timeline-service",
+          "relation": "CALLS",
+          "calls": null
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.158,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.272
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.109,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.212
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.119,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.219
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.14,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.207
+          }
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": null
+        },
+        {
+          "caller": "user-timeline-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": null
+        },
+        {
+          "caller": "post-storage-service",
+          "callee": "post-storage-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 139.2778,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.295,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.333
+          }
+        },
+        {
+          "caller": "post-storage-service",
+          "callee": "post-storage-memcached",
+          "relation": "USES",
+          "calls": {
+            "rps": 49.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.34,
+            "rps_normal": 0.0,
+            "failed_normal": null,
+            "unanswered_normal": null,
+            "net_ms_normal": null
+          }
+        },
+        {
+          "caller": "user-service",
+          "callee": "user-mongodb",
+          "relation": "USES",
+          "calls": null
+        },
+        {
+          "caller": "user-service",
+          "callee": "user-memcached",
+          "relation": "USES",
+          "calls": null
+        }
+      ],
+      "all_calls": [
+        {
+          "caller": "nginx-thrift",
+          "callee": "compose-post-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.2915,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.442
+          }
+        },
+        {
+          "caller": "nginx-thrift",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 24.4444,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 2.684,
+            "rps_normal": 0.0,
+            "failed_normal": null,
+            "unanswered_normal": null,
+            "net_ms_normal": null
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.158,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.272
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "home-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.109,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.212
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "user-timeline-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.119,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.219
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "text-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.233,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.324
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "media-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.154,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.268
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "unique-id-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.152,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.266
+          }
+        },
+        {
+          "caller": "compose-post-service",
+          "callee": "post-storage-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.14,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.207
+          }
+        },
+        {
+          "caller": "text-service",
+          "callee": "user-mention-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.136,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.232
+          }
+        },
+        {
+          "caller": "text-service",
+          "callee": "url-shorten-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.176,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.288
+          }
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "social-graph-service",
+          "relation": "CALLS",
+          "calls": {
+            "rps": 115.5,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.113,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.169
+          }
+        },
+        {
+          "caller": "home-timeline-service",
+          "callee": "home-timeline-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 139.9444,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.292,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.397
+          }
+        },
+        {
+          "caller": "post-storage-service",
+          "callee": "post-storage-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 139.2778,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.295,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.333
+          }
+        },
+        {
+          "caller": "post-storage-service",
+          "callee": "post-storage-memcached",
+          "relation": "USES",
+          "calls": {
+            "rps": 49.7222,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.34,
+            "rps_normal": 0.0,
+            "failed_normal": null,
+            "unanswered_normal": null,
+            "net_ms_normal": null
+          }
+        },
+        {
+          "caller": "social-graph-service",
+          "callee": "social-graph-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 115.5,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.119,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.183
+          }
+        },
+        {
+          "caller": "url-shorten-service",
+          "callee": "url-shorten-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.343,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.412
+          }
+        },
+        {
+          "caller": "user-timeline-service",
+          "callee": "user-timeline-mongodb",
+          "relation": "USES",
+          "calls": {
+            "rps": 128.7778,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.325,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.448
+          }
+        },
+        {
+          "caller": "user-timeline-service",
+          "callee": "user-timeline-redis",
+          "relation": "USES",
+          "calls": {
+            "rps": 142.5,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.11,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.135
+          }
+        },
+        {
+          "caller": "user-mention-service",
+          "callee": "user-memcached",
+          "relation": "USES",
+          "calls": {
+            "rps": 115.5556,
+            "failed": 0.0,
+            "unanswered": 0.0,
+            "net_ms": 0.24,
+            "rps_normal": 19.7611,
+            "failed_normal": 0.0,
+            "unanswered_normal": 0.0,
+            "net_ms_normal": 0.366
+          }
+        }
+      ]
+    },
+    "text": "SNAPSHOT 21:26:00 UTC | detector: in alarm since 21:25:30\nValues below: the last 30 s (21:25:30-21:26:00) against normal (21:19:30-21:24:30)\nDegree: a service's anomaly score divided by its alarm threshold, set on healthy runs (above 1: in alarm). It tells how abnormal the service is, not that it is the cause\nIMPACT at nginx-thrift: failed requests 0.0% (normal 0.0%), p95 6.24 ms (normal 7.12 ms), requests over 1 s 0.0% (normal 0.0%), 154 req/s (before 19.8 req/s). Traffic below is against normal, the change of this load taken out\n\nuser-service [service; Orcrist #1]\n  Registers users, logs them in and gives the author of a new post.\n  detector: degree 1.88 (in alarm since 21:22:00)\n    threads 19.5 threads (expected 43.5, normal 32.8-57.5) down, 77% of the score\n    cpu_user 5.16 mC (expected 6.83, normal 5.38-8.62) down, 13% of the score\n    cpu_system 5.42 mC (expected 6.08, normal 4.73-7.74) down, 2% of the score\n  requests: traffic 0.8x, p95 0.006 ms (normal 0.008 ms), errors not tagged in its spans\n\nnginx-thrift [service; Orcrist #2]\n  The gateway: takes the HTTP requests (compose a post, read the timelines, user actions) and calls the services that answer them.\n  detector: degree 1.29 (in alarm since 21:25:30)\n    rps 160 req/s (expected 103, normal 60.8-174) up, 30% of the score\n    cpu_user 88.5 mC (expected 129, normal 88.9-188) down, 14% of the score\n    tx_bytes 522800 B/s (expected 639900, normal 374700-1093000) down, 12% of the score\n  requests: traffic 1.0x, p95 6.24 ms (normal 7.12 ms), errors 0.0% (normal 0.0%)\n\npost-storage-service [service; Orcrist #3]\n  Stores posts and reads them back.\n  detector: degree 1.21 (in alarm since 21:25:30)\n    mem_rss 0.996 MiB/step (expected 0.0196, normal -0.199-0.246) up, 61% of the score\n    mem_working_set 1.1 MiB/step (expected 0.0139, normal -0.517-0.559) up, 20% of the score\n    cpu_system 17.7 mC (expected 23.7, normal 17.8-31.5) down, 10% of the score\n  requests: traffic 1.0x, p95 1.76 ms (normal 0.52 ms), errors not tagged in its spans\n\nNO SIGNAL OF THEIR OWN\n- post-storage-memcached [cache; neighbour of post-storage-service] degree 0.49, no spans of its own: see the calls it receives\n- home-timeline-service [service; neighbour of nginx-thrift, post-storage-service] degree 0.48, traffic 0.9x, p95 2.27 ms (normal 1.47 ms), errors not tagged in its spans\n- user-timeline-service [service; neighbour of nginx-thrift, post-storage-service] degree 0.44, traffic 0.8x, p95 0.951 ms (normal 0.863 ms), errors not tagged in its spans\n- user-memcached [cache; neighbour of user-service] degree 0.38, no spans of its own: see the calls it receives\n- post-storage-mongodb [database; neighbour of post-storage-service] degree 0.3, no spans of its own: see the calls it receives\n- 2 more neighbours without a signal: compose-post-service, user-mongodb\n\nCALLS THAT MOVED (caller -> callee; a service uses a database or cache)\n- nginx-thrift -> home-timeline-service: no traffic before, failed 0%, unanswered 0%, time between them 2.68 ms\n- post-storage-service uses post-storage-memcached: no traffic before, failed 0%, unanswered 0%, whole call 0.34 ms\n\nOTHER CALLS, as normal: nginx-thrift -> compose-post-service; nginx-thrift -> user-timeline-service (no calls seen); compose-post-service -> user-service; compose-post-service -> home-timeline-service; compose-post-service -> user-timeline-service; compose-post-service -> post-storage-service; home-timeline-service -> post-storage-service (no calls seen); user-timeline-service -> post-storage-service (no calls seen); post-storage-service uses post-storage-mongodb; user-service uses user-mongodb (no calls seen); user-service uses user-memcached (no calls seen)"
+  },
+  "architecture": "react_baseline",
+  "langsmith_run_id": "3fc09b9b-b78f-44d3-bc45-ecffa7b32a3c",
+  "experiment_name": "S-Orcrist - ReAct Snapshot B14 - Social Network - No fault (test_noop_social_network__r1_attempt-1)",
+  "agent_id": "S-Orcrist",
+  "agent_configuration_name": "S-Orcrist - ReAct Snapshot B14",
+  "stats": {
+    "run_id": "3fc09b9b-b78f-44d3-bc45-ecffa7b32a3c",
+    "experiment_name": "S-Orcrist - ReAct Snapshot B14 - Social Network - No fault (test_noop_social_network__r1_attempt-1)",
+    "status": "success",
+    "execution_time_seconds": 39.190347,
+    "total_tokens": 41632,
+    "total_cost": 0.013850999999999999,
+    "langsmith_url": "https://smith.langchain.com/o/c6e347a7-d8e4-4610-b18c-5a37e9448bb6/projects/p/9d66e647-0a32-4360-8198-97ce7fda45ac/r/3fc09b9b-b78f-44d3-bc45-ecffa7b32a3c?trace_id=3fc09b9b-b78f-44d3-bc45-ecffa7b32a3c&start_time=2026-12-25T21:26:40.428542",
+    "agent_stats": {
+      "format-output": {
+        "total_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+        "runs_count": 1,
+        "execution_time_seconds": 0.000603,
+        "models": []
+      },
+      "tools": {
+        "total_tokens": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cost": 0.0,
+        "runs_count": 7,
+        "execution_time_seconds": 15.645812000000001,
+        "models": []
+      },
+      "react-agent": {
+        "total_tokens": 41632,
+        "input_tokens": 38554,
+        "output_tokens": 3078,
+        "cost": 0.013850999999999999,
+        "runs_count": 7,
+        "execution_time_seconds": 23.530409000000002,
+        "models": [
+          "gpt-5.4-mini"
+        ]
+      }
+    }
+  },
+  "testbed": {
+    "application_name": [
+      "Social Network"
+    ],
+    "fault_name": "No fault",
+    "target_namespace": "test-social-network",
+    "trace_service_starting_point": "nginx-thrift",
+    "rca_tasks_per_iteration": "3",
+    "max_tool_calls": "14",
+    "triage_max_tool_calls": ""
+  },
+  "jaeger_start_us": null,
+  "evaluation": {
+    "detection": true,
+    "localization": true,
+    "localization_any": true,
+    "localization_legacy": true,
+    "blamed_harness": false,
+    "rca_score": 5,
+    "rca_motivation": "No fault was injected and the agent reported none; judge not called."
+  }
+}
